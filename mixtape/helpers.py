@@ -1,19 +1,22 @@
 """
 Async wrappers around spotapi + ytmusicapi for the Mixtape provider.
 
-spotapi (https://pypi.org/project/spotapi/) calls the same GraphQL queries
-that Spotify's open.spotify.com web interface issues from any browser
-session — public URLs that a logged-out visitor can reach without an OAuth
-client_id or user login. Its public surface is `spotapi.Public` for direct
-lookups and searches, and `spotapi.Artist` for artist discographies.
+spotapi (https://pypi.org/project/spotapi/, 2.x) calls the same GraphQL
+queries that Spotify's open.spotify.com web interface issues from any
+browser session — public URLs that a logged-out visitor can reach without
+an OAuth client_id or user login. Its public surface is `spotapi.Public`
+for direct lookups and searches, and `spotapi.Artist` for artist
+discographies.
 
-Because spotapi returns Spotify's raw GraphQL shape (nested
-`item.data.__typename`, `artists.items[].profile.name`, etc.) rather than the
-flat shape the parsers expect, each wrapper here normalises the response.
-Keeping the normalisers in one place means `parsers.py` is agnostic of the
-data source.
+Because spotapi returns typed dataclasses (Track, AlbumDetails,
+PlaylistDetails, ...) rather than the flat dict shape the parsers expect,
+each wrapper here normalises the response into a Web-API-shaped dict.
+Keeping the normalisers in one place means `parsers.py` is agnostic of
+the data source.
 
-All spotapi calls are blocking; everything runs through `asyncio.to_thread`.
+spotapi 2.x is natively async — search and list methods return
+``AsyncGenerator[Sequence[T], None]`` and detail getters are coroutines,
+so no ``asyncio.to_thread`` bridge is needed.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ from .matcher import Candidate
 _LOGGER = logging.getLogger(__name__)
 
 
-# ---------------- normalisation helpers (spotapi GraphQL -> Web API shape) ----------------
+# ---------------- normalisation helpers (spotapi 2.x -> Web-API dict shape) ----------------
 
 
 def _id_from_uri(uri: str | None) -> str:
@@ -44,309 +47,366 @@ def _id_from_uri(uri: str | None) -> str:
     return uri.rsplit(":", 1)[-1] if uri and ":" in uri else ""
 
 
-def _norm_images(sources: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Spotify's internal coverArt.sources is already {url,width,height}; just defensively copy."""
+def _norm_image_sources(sources: Any) -> list[dict[str, Any]]:
+    """spotapi's `Sources` list (url/height/width) -> flat dicts, biggest first.
+
+    Width and height may be ``None`` on some surfaces (playlist header images);
+    fall back to 0 so sort is stable.
+    """
     out: list[dict[str, Any]] = []
     for s in sources or []:
-        if s.get("url"):
-            out.append(
-                {
-                    "url": s["url"],
-                    "width": s.get("width") or 0,
-                    "height": s.get("height") or 0,
-                }
-            )
+        url = getattr(s, "url", None)
+        if not url:
+            continue
+        out.append(
+            {
+                "url": url,
+                "width": getattr(s, "width", None) or 0,
+                "height": getattr(s, "height", None) or 0,
+            }
+        )
     return out
 
 
-def _norm_artists(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+def _norm_artist_items(items: Any) -> list[dict[str, Any]]:
+    """`Artists.items` / `FirstArtistGroup.items` -> ``[{id, name}, ...]``.
+
+    Search `Track.artists.items[i]` is an ``ArtistItem`` with only ``uri`` +
+    ``profile`` (no ``id``); detail `TrackDetails.first_artist.items[i]` is a
+    ``FirstArtistItem`` with ``id``. getattr falls back through both.
+    """
     out: list[dict[str, Any]] = []
     for a in items or []:
-        aid = a.get("id") or _id_from_uri(a.get("uri"))
-        name = (a.get("profile") or {}).get("name") or a.get("name") or ""
+        aid = getattr(a, "id", None) or _id_from_uri(getattr(a, "uri", None))
+        profile = getattr(a, "profile", None)
+        name = getattr(profile, "name", None) if profile else None
         if not aid:
             continue
-        out.append({"id": aid, "name": name})
+        out.append({"id": aid, "name": name or ""})
     return out
 
 
-def _collect_artists(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Pull artist items from any of the three shapes spotapi uses.
+def _norm_album_of_track(album: Any) -> dict[str, Any] | None:
+    """Collapse `AlbumOfTrack` / `PlaylistTrackAlbum` into the parser's album dict."""
+    if album is None:
+        return None
+    aid = getattr(album, "id", None) or _id_from_uri(getattr(album, "uri", None))
+    cover = getattr(album, "cover_art", None)
+    sources = getattr(cover, "sources", None) if cover is not None else None
+    return {
+        "id": aid,
+        "name": getattr(album, "name", "") or "",
+        "images": _norm_image_sources(sources),
+    }
 
-    - search / playlist item: data["artists"]["items"]
-    - song_info trackUnion:   data["firstArtist"]["items"] + data["otherArtists"]["items"]
-    """
-    items = (data.get("artists") or {}).get("items")
-    if items:
-        return _norm_artists(items)
-    combined: list[dict[str, Any]] = []
-    combined.extend((data.get("firstArtist") or {}).get("items") or [])
-    combined.extend((data.get("otherArtists") or {}).get("items") or [])
-    return _norm_artists(combined)
 
-
-def _norm_track_from_track_data(data: dict[str, Any]) -> dict[str, Any]:
-    """
-    Convert spotapi's `Track` data dict (the ``data`` under an ``item``/``itemV2``
-    wrapper, or the ``trackUnion`` under song_info) to a Web-API-shaped track.
-    """
-    album_of_track = data.get("albumOfTrack") or {}
-    cover = album_of_track.get("coverArt") or {}
-    # song_info returns duration under "duration"; playlist items return it under
-    # "trackDuration". Shape is {"totalMilliseconds": int} in both cases.
-    duration = data.get("duration") or data.get("trackDuration") or {}
-    content_rating = data.get("contentRating") or {}
-    tid = data.get("id") or _id_from_uri(data.get("uri"))
+def _norm_track_from_search(t: Any) -> dict[str, Any]:
+    """Normalise a `Track` (from `search_tracks`) to Web-API shape."""
+    duration = getattr(t, "duration", None)
+    content_rating = getattr(t, "content_rating", None)
+    playability = getattr(t, "playability", None)
+    artists = getattr(t, "artists", None)
+    tid = getattr(t, "id", None) or _id_from_uri(getattr(t, "uri", None))
     return {
         "id": tid,
-        "name": data.get("name") or "",
-        "duration_ms": duration.get("totalMilliseconds"),
-        "disc_number": data.get("discNumber") or 1,
-        "track_number": data.get("trackNumber") or 0,
-        "is_playable": (data.get("playability") or {}).get("playable", True),
-        "explicit": content_rating.get("label") == "EXPLICIT",
+        "name": getattr(t, "name", "") or "",
+        "duration_ms": getattr(duration, "total_milliseconds", None) if duration else None,
+        "disc_number": 1,
+        "track_number": 0,
+        "is_playable": getattr(playability, "playable", True) if playability else True,
+        "explicit": getattr(content_rating, "label", None) == "EXPLICIT",
         "external_urls": {"spotify": f"{SPOTIFY_URL}/track/{tid}"} if tid else {},
-        "artists": _collect_artists(data),
-        "album": {
-            "id": _id_from_uri(album_of_track.get("uri")) or album_of_track.get("id") or "",
-            "name": album_of_track.get("name") or "",
-            "images": _norm_images(cover.get("sources")),
-        }
-        if album_of_track
-        else None,
+        "artists": _norm_artist_items(getattr(artists, "items", None) if artists else None),
+        "album": _norm_album_of_track(getattr(t, "album_of_track", None)),
     }
 
 
-def _norm_track_from_search_item(item: dict[str, Any]) -> dict[str, Any] | None:
-    """One entry from Public.song_search → Web-API shape, or None if we can't parse it."""
-    data = ((item.get("item") or {}).get("data")) or {}
-    if data.get("__typename") != "Track":
-        return None
-    return _norm_track_from_track_data(data)
-
-
-def _norm_track_from_playlist_item(item: dict[str, Any]) -> dict[str, Any] | None:
-    """One entry from Public.playlist_info → Web-API shape, or None if not a Track."""
-    wrap = (item.get("itemV2") or {}).get("data") or (item.get("item") or {}).get("data") or {}
-    if wrap.get("__typename") != "Track":
-        return None
-    return _norm_track_from_track_data(wrap)
-
-
-def _norm_artist(data: dict[str, Any]) -> dict[str, Any]:
-    """Normalise an artist union / search hit to Web-API shape."""
-    profile = data.get("profile") or {}
-    visuals = data.get("visuals") or {}
-    avatar = ((visuals.get("avatarImage") or {}).get("sources")) or []
-    aid = data.get("id") or _id_from_uri(data.get("uri"))
+def _norm_track_from_details(t: Any) -> dict[str, Any]:
+    """Normalise a `TrackDetails` (from `get_track`) to Web-API shape."""
+    first = getattr(t, "first_artist", None)
+    other = getattr(t, "other_artists", None)
+    artist_items: list[Any] = []
+    if first is not None:
+        artist_items.extend(getattr(first, "items", None) or [])
+    if other is not None:
+        artist_items.extend(getattr(other, "items", None) or [])
+    duration = getattr(t, "duration", None)
+    content_rating = getattr(t, "content_rating", None)
+    playability = getattr(t, "playability", None)
+    tid = getattr(t, "id", None) or _id_from_uri(getattr(t, "uri", None))
     return {
-        "id": aid,
-        "name": profile.get("name") or data.get("name") or "",
-        "external_urls": {"spotify": f"{SPOTIFY_URL}/artist/{aid}"} if aid else {},
-        "images": _norm_images(avatar),
-        "genres": profile.get("genres") or [],
+        "id": tid,
+        "name": getattr(t, "name", "") or "",
+        "duration_ms": getattr(duration, "total_milliseconds", None) if duration else None,
+        "disc_number": 1,  # TrackDetails has no disc_number; parsers.py defaults to 1
+        "track_number": getattr(t, "track_number", 0) or 0,
+        "is_playable": getattr(playability, "playable", True) if playability else True,
+        "explicit": getattr(content_rating, "label", None) == "EXPLICIT",
+        "external_urls": {"spotify": f"{SPOTIFY_URL}/track/{tid}"} if tid else {},
+        "artists": _norm_artist_items(artist_items),
+        "album": _norm_album_of_track(getattr(t, "album_of_track", None)),
     }
 
 
-def _norm_album(data: dict[str, Any]) -> dict[str, Any]:
-    cover = data.get("coverArt") or {}
-    aid = data.get("id") or _id_from_uri(data.get("uri"))
-    date_info = data.get("date") or {}
-    release_year = date_info.get("year") or ""
+def _norm_track_from_album_track(t: Any, album_dict: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalise an `AlbumTrack` (from `get_album_tracks`) to Web-API shape.
+
+    ``AlbumTrack`` carries disc + track number but no inline album; the caller
+    threads through the album dict from `get_album` so each track knows which
+    album it belongs to.
+    """
+    duration = getattr(t, "duration", None)
+    content_rating = getattr(t, "content_rating", None)
+    playability = getattr(t, "playability", None)
+    artists = getattr(t, "artists", None)
+    tid = _id_from_uri(getattr(t, "uri", None))
+    return {
+        "id": tid,
+        "name": getattr(t, "name", "") or "",
+        "duration_ms": getattr(duration, "total_milliseconds", None) if duration else None,
+        "disc_number": getattr(t, "disc_number", 1) or 1,
+        "track_number": getattr(t, "track_number", 0) or 0,
+        "is_playable": getattr(playability, "playable", True) if playability else True,
+        "explicit": getattr(content_rating, "label", None) == "EXPLICIT",
+        "external_urls": {"spotify": f"{SPOTIFY_URL}/track/{tid}"} if tid else {},
+        "artists": _norm_artist_items(getattr(artists, "items", None) if artists else None),
+        "album": album_dict,
+    }
+
+
+def _norm_track_from_playlist_track(t: Any) -> dict[str, Any]:
+    """Normalise a `PlaylistTrack` (from `get_playlist_tracks`) to Web-API shape."""
+    duration = getattr(t, "track_duration", None)
+    content_rating = getattr(t, "content_rating", None)
+    playability = getattr(t, "playability", None)
+    artists = getattr(t, "artists", None)
+    tid = _id_from_uri(getattr(t, "uri", None))
+    return {
+        "id": tid,
+        "name": getattr(t, "name", "") or "",
+        "duration_ms": getattr(duration, "total_milliseconds", None) if duration else None,
+        "disc_number": 1,
+        "track_number": 0,
+        "is_playable": getattr(playability, "playable", True) if playability else True,
+        "explicit": getattr(content_rating, "label", None) == "EXPLICIT",
+        "external_urls": {"spotify": f"{SPOTIFY_URL}/track/{tid}"} if tid else {},
+        "artists": _norm_artist_items(getattr(artists, "items", None) if artists else None),
+        "album": _norm_album_of_track(getattr(t, "album_of_track", None)),
+    }
+
+
+def _release_date_from_date(date_obj: Any) -> str:
+    """Flatten `ReleaseDate` / `ArtistReleaseDate` to ``YYYY-MM-DD`` or empty string."""
+    if date_obj is None:
+        return ""
+    iso = getattr(date_obj, "iso_string", None)
+    if iso:
+        return str(iso)[:10]
+    year = getattr(date_obj, "year", None)
+    if not year:
+        return ""
+    month = getattr(date_obj, "month", None) or 1
+    day = getattr(date_obj, "day", None) or 1
+    return f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+
+
+def _norm_album_from_details(a: Any) -> dict[str, Any]:
+    """Normalise an `AlbumDetails` (from `get_album`) to Web-API shape."""
+    artists = getattr(a, "artists", None)
+    cover = getattr(a, "cover_art", None)
+    sources = getattr(cover, "sources", None) if cover is not None else None
+    tracks_v2 = getattr(a, "tracks_v2", None)
+    total_tracks = getattr(tracks_v2, "total_count", None) if tracks_v2 is not None else None
+    aid = _id_from_uri(getattr(a, "uri", None))
     return {
         "id": aid,
-        "name": data.get("name") or "",
+        "name": getattr(a, "name", "") or "",
         "external_urls": {"spotify": f"{SPOTIFY_URL}/album/{aid}"} if aid else {},
-        "images": _norm_images(cover.get("sources")),
-        "artists": _norm_artists((data.get("artists") or {}).get("items")),
-        "release_date": str(release_year),
-        "album_type": (data.get("type") or "album").lower(),
-        "total_tracks": (data.get("tracksV2") or {}).get("totalCount")
-        or (data.get("tracks") or {}).get("totalCount"),
+        "images": _norm_image_sources(sources),
+        "artists": _norm_artist_items(getattr(artists, "items", None) if artists else None),
+        "release_date": _release_date_from_date(getattr(a, "date", None)),
+        "album_type": (getattr(a, "type", None) or "album").lower(),
+        "total_tracks": total_tracks,
+        "label": getattr(a, "label", None),
     }
 
 
-def _norm_playlist(data: dict[str, Any]) -> dict[str, Any]:
-    """
-    Normalise a Public.playlist_info payload to the Web-API playlist shape.
+def _norm_album_from_release(r: Any) -> dict[str, Any]:
+    """Normalise an `ArtistRelease` (from `get_artist_releases`) to Web-API shape."""
+    cover = getattr(r, "cover_art", None)
+    sources = getattr(cover, "sources", None) if cover is not None else None
+    aid = getattr(r, "id", None) or _id_from_uri(getattr(r, "uri", None))
+    return {
+        "id": aid,
+        "name": getattr(r, "name", "") or "",
+        "external_urls": {"spotify": f"{SPOTIFY_URL}/album/{aid}"} if aid else {},
+        "images": _norm_image_sources(sources),
+        "artists": [],
+        "release_date": _release_date_from_date(getattr(r, "date", None)),
+        "album_type": (getattr(r, "type", None) or "album").lower(),
+        "label": getattr(r, "label", None),
+    }
 
-    spotapi yields a generator of pages; each page has an ``items`` list of
-    track rows and a wrapping playlist header. We expect the caller to pass
-    the full first-page dict including header fields such as ``name`` and
-    ``ownerV2``.
+
+def _norm_artist_from_search(a: Any) -> dict[str, Any]:
+    """Normalise an `Artist` (from `search_artists`) to Web-API shape."""
+    profile = getattr(a, "profile", None)
+    visuals = getattr(a, "visuals", None)
+    avatar = getattr(visuals, "avatar_image", None) if visuals is not None else None
+    sources = getattr(avatar, "sources", None) if avatar is not None else None
+    aid = _id_from_uri(getattr(a, "uri", None))
+    return {
+        "id": aid,
+        "name": (getattr(profile, "name", None) if profile is not None else "") or "",
+        "external_urls": {"spotify": f"{SPOTIFY_URL}/artist/{aid}"} if aid else {},
+        "images": _norm_image_sources(sources),
+        "genres": [],
+    }
+
+
+def _norm_artist_from_details(a: Any) -> dict[str, Any]:
+    """Normalise an `ArtistDetails` (from `get_artist`) to Web-API shape."""
+    profile = getattr(a, "profile", None)
+    visuals = getattr(a, "visuals", None)
+    avatar = getattr(visuals, "avatar_image", None) if visuals is not None else None
+    sources = getattr(avatar, "sources", None) if avatar is not None else None
+    aid = getattr(a, "id", None) or _id_from_uri(getattr(a, "uri", None))
+    return {
+        "id": aid,
+        "name": (getattr(profile, "name", None) if profile is not None else "") or "",
+        "external_urls": {"spotify": f"{SPOTIFY_URL}/artist/{aid}"} if aid else {},
+        "images": _norm_image_sources(sources),
+        "genres": [],
+    }
+
+
+def _norm_playlist_from_details(p: Any, tracks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Normalise a `PlaylistDetails` (from `get_playlist`) to Web-API shape.
+
+    Playlist images live at ``images.items[i].sources`` — one ``ImageItem`` per
+    extracted colour/crop. Take the first one's source list; biggest ends up
+    first in ``_norm_image_sources``.
     """
-    pid = data.get("id") or _id_from_uri(data.get("uri"))
-    images = data.get("images") or {}
-    image_sources = (images.get("items") or [{}])[0].get("sources") if images else []
-    owner = (data.get("ownerV2") or {}).get("data") or data.get("owner") or {}
+    images = getattr(p, "images", None)
+    image_items = getattr(images, "items", None) if images is not None else None
+    image_sources: Any = None
+    for item in image_items or ():
+        srcs = getattr(item, "sources", None)
+        if srcs:
+            image_sources = srcs
+            break
+    owner_v2 = getattr(p, "owner_v2", None)
+    owner_data = getattr(owner_v2, "data", None) if owner_v2 is not None else None
+    owner_name = getattr(owner_data, "name", None) if owner_data is not None else ""
+    owner_uri = getattr(owner_data, "uri", None) if owner_data is not None else ""
+    pid = _id_from_uri(getattr(p, "uri", None))
     return {
         "id": pid,
-        "name": data.get("name") or "",
-        "description": data.get("description") or "",
+        "name": getattr(p, "name", "") or "",
+        "description": getattr(p, "description", "") or "",
         "external_urls": {"spotify": f"{SPOTIFY_URL}/playlist/{pid}"} if pid else {},
-        "images": _norm_images(image_sources),
+        "images": _norm_image_sources(image_sources),
         "owner": {
-            "display_name": owner.get("name") or owner.get("username") or "",
-            "id": _id_from_uri(owner.get("uri")) or owner.get("id") or "",
+            "display_name": owner_name or "",
+            "id": _id_from_uri(owner_uri) if owner_uri else "",
         },
+        "tracks": tracks,
     }
 
 
-# ---------------- Spotify (via spotapi) async wrappers ----------------
+# ---------------- Spotify (via spotapi 2.x) async wrappers ----------------
 
 
 async def sp_search_tracks(query: str, limit: int = 10) -> list[dict[str, Any]]:
-    def _run() -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        # song_search yields PAGES (lists of ~100 hits each); flatten.
-        for page in spotapi.Public.song_search(query):
-            if not isinstance(page, list):
-                continue
-            for hit in page:
-                if len(out) >= limit:
-                    return out
-                normalised = _norm_track_from_search_item(hit)
-                if normalised and normalised.get("id"):
-                    out.append(normalised)
+    """Paginated track search; returns up to ``limit`` normalised track dicts."""
+    out: list[dict[str, Any]] = []
+    async for page in spotapi.Public.search_tracks(query, limit=max(limit, 10)):
+        for t in page:
             if len(out) >= limit:
-                break
-        return out
-
-    return await asyncio.to_thread(_run)
+                return out
+            normalised = _norm_track_from_search(t)
+            if normalised.get("id"):
+                out.append(normalised)
+        if len(out) >= limit:
+            break
+    return out
 
 
 async def sp_search_artists(query: str, limit: int = 10) -> list[dict[str, Any]]:
-    def _run() -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        # artist_search yields PAGES (lists); each entry is {__typename, data:{...Artist}}.
-        for page in spotapi.Public.artist_search(query):
-            if not isinstance(page, list):
-                continue
-            for hit in page:
-                if len(out) >= limit:
-                    return out
-                data = hit.get("data") or {}
-                if data.get("__typename") != "Artist":
-                    continue
-                normalised = _norm_artist(data)
-                if normalised.get("id"):
-                    out.append(normalised)
+    """Paginated artist search; returns up to ``limit`` normalised artist dicts."""
+    out: list[dict[str, Any]] = []
+    async for page in spotapi.Public.search_artists(query, limit=max(limit, 10)):
+        for a in page:
             if len(out) >= limit:
-                break
-        return out
-
-    return await asyncio.to_thread(_run)
+                return out
+            normalised = _norm_artist_from_search(a)
+            if normalised.get("id"):
+                out.append(normalised)
+        if len(out) >= limit:
+            break
+    return out
 
 
 async def sp_track(track_id: str) -> dict[str, Any]:
-    def _run() -> dict[str, Any]:
-        resp = spotapi.Public.song_info(track_id)
-        track_union = ((resp.get("data") or {}).get("trackUnion")) or {}
-        return _norm_track_from_track_data(track_union)
-
-    return await asyncio.to_thread(_run)
+    """Fetch one track's details."""
+    details = await spotapi.Public.get_track(f"spotify:track:{track_id}")
+    return _norm_track_from_details(details)
 
 
 async def sp_album(album_id: str) -> dict[str, Any]:
-    def _run() -> dict[str, Any]:
-        # album_info can yield either dict pages (track lists) or an initial "header" page;
-        # the shape varies between spotapi releases. Walk the generator and pick up both.
-        album_header: dict[str, Any] = {}
-        tracks: list[dict[str, Any]] = []
-        for page in spotapi.Public.album_info(album_id):
-            if not isinstance(page, dict):
-                continue
-            # albumUnion header (early pages)
-            au = ((page.get("data") or {}).get("albumUnion")) or {}
-            if au and au.get("__typename") == "Album" and not album_header:
-                album_header = au
-            # tracks can live under tracksV2.items on the header, or directly under items
-            track_source = (
-                (au.get("tracksV2") or {}).get("items")
-                or page.get("items")
-                or []
-            )
-            for item in track_source:
-                td = (
-                    ((item.get("track") or {}).get("data"))
-                    or (item.get("track") or {})
-                    or ((item.get("itemV2") or {}).get("data"))
-                    or {}
-                )
-                if td.get("__typename") == "Track":
-                    tracks.append(_norm_track_from_track_data(td))
-        normalised = _norm_album(album_header) if album_header else {
-            "id": album_id,
-            "name": "",
-            "artists": [],
-            "images": [],
-            "external_urls": {"spotify": f"{SPOTIFY_URL}/album/{album_id}"},
-            "release_date": "",
-            "album_type": "album",
-        }
-        normalised["tracks"] = tracks
-        return normalised
-
-    return await asyncio.to_thread(_run)
+    """Fetch one album + its full track list."""
+    uri = f"spotify:album:{album_id}"
+    details = await spotapi.Public.get_album(uri)
+    album_dict = _norm_album_from_details(details)
+    album_ref = {
+        "id": album_dict["id"],
+        "name": album_dict["name"],
+        "images": album_dict["images"],
+    }
+    tracks: list[dict[str, Any]] = []
+    async for page in spotapi.Public.get_album_tracks(uri):
+        for t in page:
+            normalised = _norm_track_from_album_track(t, album_ref)
+            if normalised.get("id"):
+                tracks.append(normalised)
+    album_dict["tracks"] = tracks
+    return album_dict
 
 
 async def sp_playlist(playlist_id: str) -> dict[str, Any]:
-    def _run() -> dict[str, Any]:
-        pp = spotapi.PublicPlaylist(playlist_id)
-        # One cheap call for the playlist header (name, description, owner, images, etc).
-        header_resp = pp.get_playlist_info(limit=0)
-        header = ((header_resp.get("data") or {}).get("playlistV2")) or {}
-        header["id"] = header.get("id") or playlist_id
-        normalised = _norm_playlist(header)
-        if not normalised["name"]:
-            normalised["name"] = f"Spotify playlist {playlist_id}"
-
-        # Separate pass to collect all tracks via the public pagination generator.
-        tracks: list[dict[str, Any]] = []
-        for page in spotapi.Public.playlist_info(playlist_id):
-            if not isinstance(page, dict):
-                continue
-            for item in page.get("items") or []:
-                parsed = _norm_track_from_playlist_item(item)
-                if parsed:
-                    tracks.append(parsed)
-        normalised["tracks"] = tracks
-        return normalised
-
-    return await asyncio.to_thread(_run)
+    """Fetch one playlist + its full track list."""
+    uri = f"spotify:playlist:{playlist_id}"
+    details = await spotapi.Public.get_playlist(uri)
+    tracks: list[dict[str, Any]] = []
+    async for page in spotapi.Public.get_playlist_tracks(uri):
+        for t in page:
+            normalised = _norm_track_from_playlist_track(t)
+            if normalised.get("id"):
+                tracks.append(normalised)
+    return _norm_playlist_from_details(details, tracks)
 
 
 async def sp_artist(artist_id: str) -> dict[str, Any]:
-    def _run() -> dict[str, Any]:
-        a = spotapi.Artist()
-        resp = a.get_artist(artist_id)
-        au = ((resp.get("data") or {}).get("artistUnion")) or {}
-        au["id"] = au.get("id") or artist_id
-        return _norm_artist(au)
-
-    return await asyncio.to_thread(_run)
+    """Fetch one artist's profile."""
+    details = await spotapi.Public.get_artist(f"spotify:artist:{artist_id}")
+    return _norm_artist_from_details(details)
 
 
 async def sp_artist_albums(artist_id: str, limit: int = 50) -> list[dict[str, Any]]:
-    def _run() -> list[dict[str, Any]]:
-        a = spotapi.Artist()
-        resp = a.get_artist_discography(
-            artist_id, section="all", offset=0, limit=limit
-        )
-        au = ((resp.get("data") or {}).get("artistUnion")) or {}
-        disco = au.get("discography") or {}
-        out: list[dict[str, Any]] = []
-        # section="all" puts everything under disco["all"].items[].releases.items[].
-        # Older section-specific calls return disco["albums"|"singles"|"compilations"].items[].
-        for section_name in ("all", "albums", "singles", "compilations"):
-            section = disco.get(section_name) or {}
-            for row in section.get("items") or []:
-                for rel in (row.get("releases") or {}).get("items") or []:
-                    # keep the release's own `type` field if present; it's "ALBUM"/"SINGLE"/...
-                    out.append(_norm_album(rel))
-        return out
+    """Fetch an artist's album releases. ``get_artist_releases`` paginates."""
+    uri = f"spotify:artist:{artist_id}"
+    out: list[dict[str, Any]] = []
+    async for page in spotapi.Public.get_artist_releases(uri, kind="albums"):
+        for r in page:
+            if len(out) >= limit:
+                return out
+            normalised = _norm_album_from_release(r)
+            if normalised.get("id"):
+                out.append(normalised)
+        if len(out) >= limit:
+            break
+    return out
 
-    return await asyncio.to_thread(_run)
 
 
 # ---------------- YouTube Music search (unchanged from the v1 code path) ----------------
