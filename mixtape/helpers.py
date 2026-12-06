@@ -1,16 +1,17 @@
 """
-Async wrappers around spotapi + ytmusicapi for the spotube provider.
+Async wrappers around spotapi + ytmusicapi for the Mixtape provider.
 
-spotapi (https://pypi.org/project/spotapi/) hits Spotify's internal pathfinder
-GraphQL endpoints anonymously — no client_id, no login, no PO-token-style
-sidecar. Its public surface is `spotapi.Public` for direct lookups and
-searches, and `spotapi.Artist` for artist discography.
+spotapi (https://pypi.org/project/spotapi/) calls the same GraphQL queries
+that Spotify's open.spotify.com web interface issues from any browser
+session — public URLs that a logged-out visitor can reach without an OAuth
+client_id or user login. Its public surface is `spotapi.Public` for direct
+lookups and searches, and `spotapi.Artist` for artist discographies.
 
 Because spotapi returns Spotify's raw GraphQL shape (nested
 `item.data.__typename`, `artists.items[].profile.name`, etc.) rather than the
-official Web API shape, each wrapper here normalises the response into the
-flat dict shape that `parsers.py` already knows how to handle. Keeping the
-normalisers in one place means `parsers.py` is agnostic of the data source.
+flat shape the parsers expect, each wrapper here normalises the response.
+Keeping the normalisers in one place means `parsers.py` is agnostic of the
+data source.
 
 All spotapi calls are blocking; everything runs through `asyncio.to_thread`.
 """
@@ -400,14 +401,13 @@ async def ytm_search_candidates(
     return await asyncio.to_thread(_run)
 
 
-# ---------------- yt-dlp stream resolution (vendored from Boombox) ----------------
+# ---------------- yt-dlp stream resolution ----------------
 #
-# Previously this module did `from music_assistant.providers.ytmusic_anon.helpers
-# import extract_stream_format`, which meant Mixtape silently broke the moment
-# Boombox was disabled or uninstalled. Keep a self-contained copy here so the
-# two providers are independent. Changes to the Boombox copy are not
-# automatically picked up — treat the two as sibling implementations and port
-# fixes across when either side's streaming behaviour changes.
+# Mixtape keeps its own copy of the YouTube stream-resolution logic so it does
+# not depend on the Boombox provider being installed or loaded. The Boombox
+# project maintains a sibling copy of the same cascade; fixes land in one
+# repository and are ported to the other when either side's streaming
+# behaviour changes.
 
 _YT_DLP_MOD: Any = None
 
@@ -420,7 +420,11 @@ def _get_yt_dlp() -> Any:
     return _YT_DLP_MOD
 
 
-# See Boombox helpers for the full rationale behind this cascade.
+# yt-dlp player_client preference order. The entries are ordered by how well
+# their format URLs behave with ffmpeg's default open-ended Range request;
+# ios_producer (added in yt-dlp 2026.11.23) is used first, with tv_simply and
+# mweb as fallbacks. On a 403 or transient failure mid-stream, the cascade
+# falls through to the next entry.
 _CLIENT_CASCADE_WITH_PO: tuple[str, ...] = ("ios_producer", "tv_simply")
 _CLIENT_CASCADE_NO_PO: tuple[str, ...] = ("ios_producer", "tv_simply", "mweb")
 
@@ -433,10 +437,16 @@ async def extract_stream_format(
     exclude_clients: tuple[str, ...] = (),
     prefer_client: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve the best anonymous audio stream for a videoId (Mixtape copy).
+    """Resolve the best audio stream for a YouTube videoId.
 
-    See the Boombox docstring for the full extraction notes; this copy exists so
-    Mixtape doesn't depend on Boombox being loaded.
+    Returns the yt-dlp format dict for the chosen stream (keys: url, abr, asr,
+    audio_channels, audio_ext, ...). The caller is responsible for consuming
+    the url promptly because the signed URL expires.
+
+    YouTube Music requires a PO Token for playback through yt-dlp's current
+    anonymous clients; without one, the format list has no playable entries.
+    Users install the "YouTube Music PO Token Generator" addon (shipped in the
+    official Music Assistant add-ons repository) to provide one.
     """
     cascade = _CLIENT_CASCADE_WITH_PO if po_token_server_url else _CLIENT_CASCADE_NO_PO
     ordered = (prefer_client, *cascade) if prefer_client else cascade

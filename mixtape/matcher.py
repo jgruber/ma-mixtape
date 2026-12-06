@@ -1,11 +1,9 @@
 """
-Spotube-style ranker that picks the best YouTube video for a given Spotify track.
+Rank YouTube candidates for a given Spotify track.
 
-Port of ``rankResults()`` in team-spotube/spotube's
-``lib/services/sourced_track/sourced_track.dart``. Additive, order-insensitive
-scoring; duration isn't used (YouTube uploads routinely trim/extend by a few
-seconds, and spotube's own experience is that duration tolerance costs more
-precision than it buys).
+Additive, order-insensitive scoring. Duration is not scored because YouTube
+uploads routinely trim or extend by a few seconds, which causes more wrong
+matches than it prevents.
 
 Scoring per candidate (summed):
   +1  per Spotify-track artist whose name is a channel-artist of the candidate
@@ -72,7 +70,7 @@ def score_candidate(spotify_track: dict[str, Any], candidate: Candidate) -> int:
     if official_hit:
         score += 1
     if title_hit and official_hit:
-        score += 2  # spotube's combined bonus
+        score += 2  # combined-signal bonus
     return score
 
 

@@ -1,13 +1,12 @@
 """
-Spotube music provider for Music Assistant.
+Mixtape music provider for Music Assistant.
 
-Mirrors the team-spotube/spotube approach: catalog & playlists come from the
-Spotify catalog; audio playback is YouTube, resolved on demand via yt-dlp.
-
-Spotify access is anonymous via `spotapi` (no client_id, no login) — same
-pattern spotdl ships. Playback goes through the ytmusic_anon provider's
-yt-dlp pipeline, so the two providers share the tv_simply client config and
-the deno runtime.
+Reads Spotify's public open.spotify.com catalog (track metadata, album track
+lists, playlist contents, artist discographies) by calling the same GraphQL
+queries the web interface issues from any browser session. Mixtape never
+streams audio from Spotify — Spotify's audio stream is a Premium service and
+is out of scope. For playback, each matched track is resolved on YouTube with
+yt-dlp and streamed from there.
 
 Pasted Spotify URLs or URIs in the search box short-circuit to a direct
 lookup, so e.g. ``https://open.spotify.com/playlist/37i9…`` resolves that
@@ -97,12 +96,12 @@ DEFAULT_STREAM_URL_EXPIRATION = 3600
 async def setup(
     mass: MusicAssistant, manifest: ProviderManifest, config: ProviderConfig
 ) -> ProviderInstanceType:
-    """Initialise the spotube provider — anonymous, no credentials required."""
-    return SpotubeProvider(mass, manifest, config, SUPPORTED_FEATURES)
+    """Initialise the Mixtape provider — no account or credentials required."""
+    return MixtapeProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
-class SpotubeProvider(MusicProvider):
-    """Spotify catalog (anonymous via spotapi), YouTube playback (via yt-dlp)."""
+class MixtapeProvider(MusicProvider):
+    """Reads Spotify's public web catalog; plays each track via YouTube and yt-dlp."""
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -177,8 +176,8 @@ class SpotubeProvider(MusicProvider):
         if not (want_tracks or want_artists):
             return results
 
-        # Run both legs in parallel — spotapi's cold-start is slow enough that
-        # running them sequentially sometimes trips MA's per-provider search timeout.
+        # Run both legs in parallel so a slow spotapi cold-start doesn't
+        # push the combined search past MA's per-provider search timeout.
         track_task = (
             asyncio.create_task(sp_search_tracks(search_query, limit=limit))
             if want_tracks
@@ -193,12 +192,12 @@ class SpotubeProvider(MusicProvider):
             try:
                 results.tracks = self._parse_many(parse_track, await track_task)
             except Exception as err:  # noqa: BLE001
-                self.logger.debug("Spotube track search failed: %s", err)
+                self.logger.debug("Spotify track search failed: %s", err)
         if artist_task is not None:
             try:
                 results.artists = self._parse_many(parse_artist, await artist_task)
             except Exception as err:  # noqa: BLE001
-                self.logger.debug("Spotube artist search failed: %s", err)
+                self.logger.debug("Spotify artist search failed: %s", err)
         return results
 
     def _parse_many(self, parser, items):
@@ -268,13 +267,12 @@ class SpotubeProvider(MusicProvider):
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Resolve a YouTube stream for a Spotify track id.
 
-        Flow (same as spotube's SourcedTrack):
-          1. Fetch the Spotify track to get name/artists.
+        Flow:
+          1. Fetch the Spotify track metadata (name, artists).
           2. Search YouTube Music for candidates with ``<primary_artist> <track_name>``.
-          3. Score with the spotube additive heuristic and pick the top.
-          4. Resolve the chosen video_id via :func:`.helpers.extract_stream_format`
-             (same yt-dlp pipeline Boombox uses, vendored here to keep the two
-             providers independent).
+          3. Score candidates with an additive heuristic (see :mod:`.matcher`)
+             and pick the top.
+          4. Resolve the chosen video_id via :func:`.helpers.extract_stream_format`.
         """
         sp_track_obj = await sp_track(item_id)
         if not sp_track_obj.get("id"):
@@ -292,7 +290,7 @@ class SpotubeProvider(MusicProvider):
                 f"Could not rank a best YouTube match for Spotify track {item_id}"
             )
         self.logger.debug(
-            "Spotube match: spotify=%s(%s) -> yt=%s(%s)",
+            "Mixtape match: spotify=%s(%s) -> yt=%s(%s)",
             sp_track_obj.get("name"),
             item_id,
             best.title,
