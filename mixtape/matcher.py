@@ -77,7 +77,12 @@ def score_candidate(spotify_track: dict[str, Any], candidate: Candidate) -> int:
 def pick_best(
     spotify_track: dict[str, Any], candidates: Iterable[Candidate]
 ) -> Candidate | None:
-    """Return the highest-scored candidate, de-duplicated by video_id."""
+    """Return the highest-scored candidate, de-duplicated by video_id.
+
+    Ties break on video_id (lexicographic ascending), which makes the pick
+    deterministic across runs even when the upstream search returns
+    candidates in a different order on the two calls.
+    """
     seen: set[str] = set()
     best: Candidate | None = None
     best_score = -(1 << 30)
@@ -86,7 +91,9 @@ def pick_best(
             continue
         seen.add(c.video_id)
         s = score_candidate(spotify_track, c)
-        if s > best_score:
+        if s > best_score or (
+            s == best_score and best is not None and c.video_id < best.video_id
+        ):
             best_score = s
             best = c
     return best

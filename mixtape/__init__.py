@@ -19,8 +19,8 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from collections.abc import AsyncGenerator, Sequence
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 from music_assistant_models.config_entries import ConfigEntry
@@ -47,7 +47,11 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.models.music_provider import MusicProvider
 
-from .constants import CONF_MARKET
+from .constants import (
+    CONF_MARKET,
+    CONF_PO_TOKEN_SERVER_URL,
+    DEFAULT_PO_TOKEN_SERVER_URL,
+)
 from .helpers import (
     extract_stream_format,
     sp_album,
@@ -57,6 +61,7 @@ from .helpers import (
     sp_search_artists,
     sp_search_tracks,
     sp_track,
+    stream_in_chunks,
     ytm_search_candidates,
 )
 from .matcher import pick_best
@@ -83,11 +88,17 @@ SUPPORTED_FEATURES = {
 }
 
 # Spotify URL and URI shapes we handle in search(). Captures (kind, id).
+# Spotify IDs are 22-char base62; anchor + length-bound so a URL inside a
+# longer string can't match, and so an obviously malformed id is rejected
+# before we issue any Spotify request.
 _SPOTIFY_URL_RE = re.compile(
-    r"https?://open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|album|playlist|artist)/([A-Za-z0-9]+)",
+    r"https?://open\.spotify\.com/(?:intl-[a-z]{2}/)?"
+    r"(track|album|playlist|artist)/([A-Za-z0-9]{22})(?:[/?#].*)?",
     re.IGNORECASE,
 )
-_SPOTIFY_URI_RE = re.compile(r"spotify:(track|album|playlist|artist):([A-Za-z0-9]+)")
+_SPOTIFY_URI_RE = re.compile(
+    r"spotify:(track|album|playlist|artist):([A-Za-z0-9]{22})"
+)
 
 # Default TTL for a resolved YouTube stream URL when the "expire" query param is absent.
 DEFAULT_STREAM_URL_EXPIRATION = 3600
@@ -111,6 +122,46 @@ class MixtapeProvider(MusicProvider):
     def market(self) -> str:
         return str(self.config.get_value(CONF_MARKET) or "US")
 
+    @property
+    def po_token_server_url(self) -> str:
+        value = (self.config.get_value(CONF_PO_TOKEN_SERVER_URL) or "").strip()
+        if not value:
+            return ""
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https"):
+            self.logger.warning(
+                "PO Token server URL has unsupported scheme %r; ignoring",
+                parsed.scheme,
+            )
+            return ""
+        if not parsed.netloc:
+            self.logger.warning("PO Token server URL has no host; ignoring")
+            return ""
+        return value
+
+    async def loaded_in_mass(self) -> None:
+        """Initialise per-instance caches."""
+        self._album_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+    async def _cached_sp_album(self, album_id: str) -> dict[str, Any]:
+        """Cache sp_album responses for a short TTL.
+
+        MA calls ``get_album`` and ``get_album_tracks`` back-to-back for the
+        same album when opening an album page; without this cache we would
+        hit Spotify's pagination endpoints twice for every open.
+        """
+        cache = getattr(self, "_album_cache", None)
+        if cache is None:
+            return await sp_album(album_id)
+        now = asyncio.get_running_loop().time()
+        if entry := cache.get(album_id):
+            ts, data = entry
+            if now - ts < 300:
+                return data
+        data = await sp_album(album_id)
+        cache[album_id] = (now, data)
+        return data
+
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
         return (
             ConfigEntry(
@@ -124,6 +175,20 @@ class MixtapeProvider(MusicProvider):
                     "IP by default; this is informational for the UI."
                 ),
                 advanced=True,
+            ),
+            ConfigEntry(
+                key=CONF_PO_TOKEN_SERVER_URL,
+                type=ConfigEntryType.STRING,
+                default_value=DEFAULT_PO_TOKEN_SERVER_URL,
+                required=False,
+                description=(
+                    "URL of a bgutil-ytdlp-pot-provider server. The upstream "
+                    "Music Assistant addons repo ships one as \"YouTube Music "
+                    "PO Token Generator\"; install and start it, then leave "
+                    "this at the default. Mixtape and Boombox can share the "
+                    "same token server. Without a PO token server, YouTube "
+                    "returns no playable formats and track playback fails."
+                ),
             ),
         )
 
@@ -220,11 +285,11 @@ class MixtapeProvider(MusicProvider):
         return self._parse_many(parse_album, raw)
 
     async def get_album(self, prov_album_id: str) -> Album:
-        raw = await sp_album(prov_album_id)
+        raw = await self._cached_sp_album(prov_album_id)
         return parse_album(self.instance_id, self.domain, raw)
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
-        raw = await sp_album(prov_album_id)
+        raw = await self._cached_sp_album(prov_album_id)
         tracks: list[Track] = []
         for i, t in enumerate(raw.get("tracks") or [], start=1):
             try:
@@ -297,7 +362,10 @@ class MixtapeProvider(MusicProvider):
             best.video_id,
         )
 
-        fmt = await extract_stream_format(best.video_id)
+        fmt = await extract_stream_format(
+            best.video_id,
+            po_token_server_url=self.po_token_server_url or None,
+        )
         url = fmt["url"]
         expiration = DEFAULT_STREAM_URL_EXPIRATION
         if parsed_q := parse_qs(urlparse(url).query):
@@ -320,13 +388,53 @@ class MixtapeProvider(MusicProvider):
             item_id=item_id,
             audio_format=audio_format,
             media_type=MediaType.TRACK,
-            stream_type=StreamType.HTTP,
-            path=url,
+            stream_type=StreamType.CUSTOM,
+            # Seek is approximate (CBR extrapolation from ``abr``); good enough
+            # for m4a 140 which is near-CBR.
             can_seek=True,
             allow_seek=True,
             expiration=expiration,
             is_realtime=True,
+            # Hand the resolved fmt and the YouTube video_id to
+            # ``get_audio_stream`` so it can issue bounded-Range reads and
+            # re-extract on a 403 without needing another Spotify → YouTube
+            # resolution round-trip.
+            data={
+                "video_id": best.video_id,
+                "fmt": fmt,
+                "abr_kbps": float(fmt.get("abr") or 0),
+            },
         )
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: int = 0
+    ) -> AsyncGenerator[bytes]:
+        """Yield audio bytes for a track with bounded-Range chunking + retry.
+
+        See :func:`.helpers.stream_in_chunks` for the chunking/retry contract.
+        """
+        data = streamdetails.data or {}
+        fmt = data.get("fmt")
+        video_id = data.get("video_id")
+        if not isinstance(fmt, dict) or not video_id:
+            raise RuntimeError(
+                f"Cannot resume stream for {streamdetails.item_id} without "
+                "the original yt-dlp format dict and video_id"
+            )
+        start_byte = 0
+        if seek_position > 0:
+            abr_kbps = float(data.get("abr_kbps") or fmt.get("abr") or 0)
+            if abr_kbps > 0:
+                start_byte = int(seek_position * abr_kbps * 125)
+        async for chunk in stream_in_chunks(
+            self.mass.http_session,
+            str(video_id),
+            fmt,
+            po_token_server_url=self.po_token_server_url or None,
+            start_byte=start_byte,
+            logger=self.logger,
+        ):
+            yield chunk
 
     # ---------------- browse ----------------
 

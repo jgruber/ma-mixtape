@@ -22,8 +22,11 @@ import asyncio
 import importlib
 import logging
 import re
-from typing import Any, Iterator
+import urllib.parse
+from collections.abc import AsyncGenerator, Callable
+from typing import Any
 
+import aiohttp
 import spotapi
 import ytmusicapi
 
@@ -478,7 +481,7 @@ async def extract_stream_format(
             "extractor_args": extractor_args,
             "remote_components": {"ejs:github"},
         }
-        url = f"{YT_DOMAIN}/watch?v={video_id}"
+        url = f"{YT_DOMAIN}/watch?" + urllib.parse.urlencode({"v": video_id})
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
             selector = ydl.build_format_selector(selector_expr)
@@ -488,3 +491,153 @@ async def extract_stream_format(
             return fmt
 
     return await asyncio.to_thread(_run)
+
+
+def picked_client_of(fmt: dict[str, Any]) -> str:
+    """Return the googlevideo URL's ``c=`` tag for a resolved format."""
+    return urllib.parse.parse_qs(urllib.parse.urlparse(fmt.get("url", "")).query).get(
+        "c", ["?"]
+    )[0]
+
+
+def ytdlp_client_for_url_tag(url_tag: str) -> str | None:
+    """Translate a googlevideo ``c=`` tag to yt-dlp's ``player_client`` key.
+
+    YouTube's InnerTube client-name and yt-dlp's player_client key don't line
+    up by casefolding; walk ``INNERTUBE_CLIENTS`` at runtime so new clients
+    appear automatically as yt-dlp adds them.
+    """
+    if not url_tag or url_tag == "?":
+        return None
+    try:
+        innertube_clients = _get_yt_dlp().extractor.youtube._base.INNERTUBE_CLIENTS
+    except (AttributeError, ImportError):
+        return None
+    target = url_tag.upper()
+    for key, cfg in innertube_clients.items():
+        client_name = (
+            ((cfg.get("INNERTUBE_CONTEXT") or {}).get("client") or {}).get("clientName")
+        )
+        if client_name and str(client_name).upper() == target:
+            return str(key)
+    return None
+
+
+# 1 MiB read window: bounded Range request; see Boombox for discussion.
+_STREAM_CHUNK_BYTES = 1 << 20
+
+
+async def stream_in_chunks(
+    http_session: aiohttp.ClientSession,
+    video_id: str,
+    fmt: dict[str, Any],
+    *,
+    quality: str = "best",
+    po_token_server_url: str | None = None,
+    start_byte: int = 0,
+    prefer_client: str | None = None,
+    on_client_change: Callable[[str], None] | None = None,
+    logger: logging.Logger | None = None,
+) -> AsyncGenerator[bytes]:
+    """Yield the audio bytes of ``video_id`` with bounded ``Range`` requests.
+
+    Mirrors the Boombox implementation: ``Range: bytes=START-END`` reads with
+    a cascade re-extract on 403 or transient failure mid-stream. Resumes at
+    the same byte offset after a client switch; the m4a container is
+    byte-addressable within the same codec, so a resume decodes cleanly.
+    """
+    log = logger or _LOGGER
+    excluded: set[str] = set()
+    current_fmt = fmt
+    offset = start_byte
+    total: int | None = None
+    did_cascade = False
+    change_reported = False
+
+    def _exclude(url_tag: str) -> None:
+        key = ytdlp_client_for_url_tag(url_tag)
+        if key is None:
+            raise RuntimeError(
+                f"googlevideo URL for {video_id} carries unknown client tag "
+                f"{url_tag!r}; cannot continue cascade"
+            )
+        excluded.add(key)
+
+    while True:
+        url = current_fmt["url"]
+        end = offset + _STREAM_CHUNK_BYTES - 1
+        headers = {"Range": f"bytes={offset}-{end}"}
+        try:
+            async with http_session.get(url, headers=headers) as resp:
+                if resp.status == 416:
+                    # Range request past end of file — track consumed.
+                    return
+                if resp.status == 403:
+                    failing_tag = picked_client_of(current_fmt)
+                    _exclude(failing_tag)
+                    log.warning(
+                        "googlevideo 403 for %s on client %s at byte offset %d; "
+                        "retrying with next player_client (excluded: %s)",
+                        video_id,
+                        failing_tag,
+                        offset,
+                        ", ".join(sorted(excluded)) or "none",
+                    )
+                    current_fmt = await extract_stream_format(
+                        video_id,
+                        quality=quality,
+                        po_token_server_url=po_token_server_url,
+                        exclude_clients=tuple(excluded),
+                        prefer_client=prefer_client,
+                    )
+                    did_cascade = True
+                    continue
+                resp.raise_for_status()
+                if total is None:
+                    cr = resp.headers.get("Content-Range", "")
+                    if "/" in cr:
+                        size_part = cr.rsplit("/", 1)[1].strip()
+                        if size_part and size_part != "*":
+                            try:
+                                total = int(size_part)
+                            except ValueError:
+                                total = None
+                if did_cascade and not change_reported and on_client_change is not None:
+                    winner_tag = picked_client_of(current_fmt)
+                    winner_key = ytdlp_client_for_url_tag(winner_tag)
+                    if winner_key:
+                        try:
+                            on_client_change(winner_key)
+                        except Exception:  # noqa: BLE001
+                            log.exception(
+                                "on_client_change callback raised for %s; "
+                                "continuing stream",
+                                winner_key,
+                            )
+                        change_reported = True
+                chunk_bytes = 0
+                async for chunk in resp.content.iter_chunked(64 * 1024):
+                    yield chunk
+                    offset += len(chunk)
+                    chunk_bytes += len(chunk)
+                if chunk_bytes < _STREAM_CHUNK_BYTES:
+                    return
+        except aiohttp.ClientError as err:
+            log.warning(
+                "chunk fetch failed for %s at byte offset %d (%s); re-extracting",
+                video_id,
+                offset,
+                err.__class__.__name__,
+            )
+            _exclude(picked_client_of(current_fmt))
+            current_fmt = await extract_stream_format(
+                video_id,
+                quality=quality,
+                po_token_server_url=po_token_server_url,
+                exclude_clients=tuple(excluded),
+                prefer_client=prefer_client,
+            )
+            did_cascade = True
+            continue
+        if total is not None and offset >= total:
+            return

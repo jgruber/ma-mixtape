@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import date
 from typing import Any
 
 from music_assistant_models.enums import AlbumType, ContentType, ImageType, MediaType
