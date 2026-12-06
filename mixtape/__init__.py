@@ -40,6 +40,7 @@ from music_assistant_models.media_items import (
     ItemMapping,
     MediaItemType,
     Playlist,
+    ProviderMapping,
     SearchResults,
     Track,
 )
@@ -57,6 +58,7 @@ from .helpers import (
     sp_album,
     sp_artist,
     sp_artist_albums,
+    sp_charts,
     sp_playlist,
     sp_search_artists,
     sp_search_tracks,
@@ -439,4 +441,37 @@ class MixtapeProvider(MusicProvider):
     # ---------------- browse ----------------
 
     async def browse(self, path: str) -> Sequence[MediaItemType | ItemMapping | BrowseFolder]:
-        return []
+        """Expose Spotify's public editorial charts as browsable playlists.
+
+        Spotify's anonymous web catalog has almost no browse surface — only a
+        small fixed set of chart playlists (Top 50 Global/USA, Today's Top
+        Hits, ...) are reachable without login. They land at the browse root;
+        everything beyond that relies on search or a pasted Spotify URL.
+
+        The returned Playlist objects carry only their id + name; MA fetches
+        the track list via ``get_playlist_tracks`` when the user clicks in,
+        which keeps the browse response cheap.
+        """
+        try:
+            charts = await sp_charts()
+        except Exception as err:  # noqa: BLE001
+            self.logger.debug("Failed to fetch Spotify charts: %s", err)
+            return []
+        out: list[Playlist] = []
+        for chart in charts:
+            out.append(
+                Playlist(
+                    item_id=chart["id"],
+                    provider=self.instance_id,
+                    name=chart["name"],
+                    provider_mappings={
+                        ProviderMapping(
+                            item_id=chart["id"],
+                            provider_domain=self.domain,
+                            provider_instance=self.instance_id,
+                        )
+                    },
+                    is_editable=False,
+                )
+            )
+        return out

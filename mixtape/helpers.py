@@ -392,6 +392,26 @@ async def sp_artist(artist_id: str) -> dict[str, Any]:
     return _norm_artist_from_details(details)
 
 
+async def sp_charts() -> list[dict[str, str]]:
+    """Return Spotify's public editorial charts as ``[{id, name}, ...]``.
+
+    The anonymous web catalog exposes a small fixed set of chart playlists
+    (Top 50 Global/USA, Today's Top Hits, ...) and nothing else by way of
+    curated browse. ``list_charts`` is synchronous in spotapi 2.x, so we
+    hop it onto a worker thread to keep the event loop responsive.
+    """
+    def _run() -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        for c in spotapi.Public.list_charts():
+            playlist_id = getattr(c, "playlist_id", None)
+            name = getattr(c, "name", None) or getattr(c, "key", None) or ""
+            if playlist_id and name:
+                out.append({"id": playlist_id, "name": name})
+        return out
+
+    return await asyncio.to_thread(_run)
+
+
 async def sp_artist_albums(artist_id: str, limit: int = 50) -> list[dict[str, Any]]:
     """Fetch an artist's album releases. ``get_artist_releases`` paginates."""
     uri = f"spotify:artist:{artist_id}"
