@@ -392,6 +392,35 @@ async def sp_artist(artist_id: str) -> dict[str, Any]:
     return _norm_artist_from_details(details)
 
 
+async def sp_similar_tracks(track_id: str, limit: int = 25) -> list[dict[str, Any]]:
+    """Return tracks similar to the given Spotify track.
+
+    Spotify exposes a per-track "radio" in its anonymous web catalog: a
+    dynamically generated playlist seeded from one track. We ask for that
+    playlist and return its track list, filtering out the seed so callers
+    don't get the same track they handed in.
+    """
+    seed_uri = f"spotify:track:{track_id}"
+    radio = await spotapi.Public.get_radio(seed_uri)
+    if not radio:
+        return []
+    playlist_id = getattr(radio, "id", None)
+    if not playlist_id or getattr(radio, "kind", None) != "playlist":
+        return []
+    playlist_uri = f"spotify:playlist:{playlist_id}"
+    tracks: list[dict[str, Any]] = []
+    async for page in spotapi.Public.get_playlist_tracks(playlist_uri):
+        for t in page:
+            normalised = _norm_track_from_playlist_track(t)
+            tid = normalised.get("id")
+            if not tid or tid == track_id:
+                continue
+            tracks.append(normalised)
+            if len(tracks) >= limit:
+                return tracks
+    return tracks
+
+
 async def sp_charts() -> list[dict[str, str]]:
     """Return Spotify's public editorial charts as ``[{id, name}, ...]``.
 

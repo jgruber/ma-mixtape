@@ -11,6 +11,15 @@ yt-dlp and streamed from there.
 Pasted Spotify URLs or URIs in the search box short-circuit to a direct
 lookup, so e.g. ``https://open.spotify.com/playlist/37i9…`` resolves that
 playlist instead of a text search.
+
+Audio quality is whatever YouTube hands to an anonymous visitor — in practice
+an m4a (AAC) format at roughly 128 kbps VBR, which YouTube itself labels as
+its "medium" tier. The higher tiers (m4a 256 kbps, opus 320 kbps) are gated
+behind an authenticated Premium session and are not reachable from here. This
+provider does not try to reach them: it uses the same formats any logged-out
+browser session is served, which is why it is a legitimate consumer of the
+anonymous web catalog rather than a workaround for YouTube's or Spotify's
+subscription tiers.
 """
 
 from __future__ import annotations
@@ -62,6 +71,7 @@ from .helpers import (
     sp_playlist,
     sp_search_artists,
     sp_search_tracks,
+    sp_similar_tracks,
     sp_track,
     stream_in_chunks,
     ytm_search_candidates,
@@ -87,6 +97,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.BROWSE,
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_ALBUMS,
+    ProviderFeature.SIMILAR_TRACKS,
 }
 
 # Spotify URL and URI shapes we handle in search(). Captures (kind, id).
@@ -314,6 +325,32 @@ class MixtapeProvider(MusicProvider):
             raise MediaNotFoundError(f"Spotify track {prov_track_id} not found")
         return parse_track(self.instance_id, self.domain, raw)
 
+    async def get_similar_tracks(self, prov_track_id: str, limit: int = 25) -> list[Track]:
+        """Return Spotify's "radio" tracks seeded from a given track.
+
+        Spotify builds a short dynamically-generated playlist from any single
+        track; we fetch that playlist and hand its tracks to MA. Each track
+        resolves to a real YouTube stream only when MA calls
+        :meth:`get_stream_details`, so recommending a track costs no yt-dlp
+        work until the user actually plays it.
+        """
+        try:
+            raw_tracks = await sp_similar_tracks(prov_track_id, limit=limit)
+        except Exception as err:  # noqa: BLE001
+            self.logger.debug(
+                "Spotify radio lookup failed for %s: %s", prov_track_id, err
+            )
+            return []
+        out: list[Track] = []
+        for raw in raw_tracks:
+            try:
+                out.append(parse_track(self.instance_id, self.domain, raw))
+            except ValueError as err:
+                self.logger.debug(
+                    "Skipping similar track %s: %s", raw.get("id"), err
+                )
+        return out
+
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         raw = await sp_playlist(prov_playlist_id)
         return parse_playlist(self.instance_id, self.domain, raw)
@@ -374,9 +411,14 @@ class MixtapeProvider(MusicProvider):
             audio_format=audio_format,
             media_type=MediaType.TRACK,
             stream_type=StreamType.CUSTOM,
-            # Seek is approximate (CBR extrapolation from ``abr``); good enough
-            # for m4a 140 which is near-CBR.
-            can_seek=True,
+            # Byte-seeking into YouTube's m4a is unsafe: the mdat atom has no
+            # self-synchronising headers, so a Range request past the moov
+            # atom lands FFmpeg mid-container and it misreads the payload as
+            # an mpeg4 video stream. Tell MA we can't do the seek ourselves;
+            # it still exposes the seek UI (``allow_seek``) and applies the
+            # time offset via ``ffmpeg -ss`` against the full-from-byte-0
+            # stream we serve, which IS container-aware.
+            can_seek=False,
             allow_seek=True,
             expiration=expiration,
             is_realtime=True,

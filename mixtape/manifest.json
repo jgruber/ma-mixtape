@@ -2,7 +2,7 @@
   "type": "music",
   "domain": "mixtape",
   "name": "Mixtape",
-  "description": "Spotify catalog, YouTube audio. Reads open.spotify.com's public web catalog for search and playlist metadata, and plays audio from YouTube via yt-dlp. Does not retrieve or play audio from Spotify. Does not require, use, or substitute for a Spotify account. No library sync, no personalized recommendations, no official support. Runs alongside the official Spotify provider; if you have Spotify Premium, keep that one for playback and use Mixtape only to browse.",
+  "description": "Spotify catalog, YouTube audio. Reads open.spotify.com's public web catalog for search and playlist metadata, and plays audio from YouTube via yt-dlp. Does not retrieve or play audio from Spotify. Does not require, use, or substitute for a Spotify account. Audio quality is YouTube's anonymous-tier format (~128 kbps VBR m4a) — the same tier any logged-out visitor is served, not Premium quality. No library sync, no personalized recommendations, no official support. Runs alongside the official Spotify provider; if you have Spotify Premium, keep that one for playback and use Mixtape only to browse.",
   "codeowners": ["@jgruber"],
   "credits": [
     "[spotapi](https://pypi.org/project/spotapi/)"
