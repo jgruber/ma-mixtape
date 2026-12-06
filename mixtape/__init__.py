@@ -144,6 +144,11 @@ class MixtapeProvider(MusicProvider):
     async def loaded_in_mass(self) -> None:
         """Initialise per-instance caches."""
         self._album_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        # Spotify-track-id → best-match YouTube video_id. Populated by
+        # ``get_stream_details`` and consulted by ``get_audio_stream`` on
+        # resume/seek, because ``StreamDetails.data`` is marked
+        # ``serialize="omit"`` and does not survive serialization.
+        self._video_id_for_spotify: dict[str, str] = {}
 
     async def _cached_sp_album(self, album_id: str) -> dict[str, Any]:
         """Cache sp_album responses for a short TTL.
@@ -341,31 +346,9 @@ class MixtapeProvider(MusicProvider):
              and pick the top.
           4. Resolve the chosen video_id via :func:`.helpers.extract_stream_format`.
         """
-        sp_track_obj = await sp_track(item_id)
-        if not sp_track_obj.get("id"):
-            raise MediaNotFoundError(f"Spotify track {item_id} not found")
-
-        candidates = await ytm_search_candidates(sp_track_obj, limit=10)
-        if not candidates:
-            raise MediaNotFoundError(
-                f"No YouTube match for Spotify track {item_id} "
-                f"('{sp_track_obj.get('name')}')"
-            )
-        best = pick_best(sp_track_obj, candidates)
-        if not best:
-            raise MediaNotFoundError(
-                f"Could not rank a best YouTube match for Spotify track {item_id}"
-            )
-        self.logger.debug(
-            "Mixtape match: spotify=%s(%s) -> yt=%s(%s)",
-            sp_track_obj.get("name"),
-            item_id,
-            best.title,
-            best.video_id,
-        )
-
+        video_id = await self._resolve_video_id(item_id)
         fmt = await extract_stream_format(
-            best.video_id,
+            video_id,
             po_token_server_url=self.po_token_server_url or None,
         )
         url = fmt["url"]
@@ -398,30 +381,72 @@ class MixtapeProvider(MusicProvider):
             expiration=expiration,
             is_realtime=True,
             # Hand the resolved fmt and the YouTube video_id to
-            # ``get_audio_stream`` so it can issue bounded-Range reads and
-            # re-extract on a 403 without needing another Spotify → YouTube
-            # resolution round-trip.
+            # ``get_audio_stream`` on the first play so it can skip an extra
+            # yt-dlp extract. StreamDetails.data is ``serialize="omit"``, so
+            # it won't survive a pause/resume that rehydrates streamdetails;
+            # get_audio_stream falls back to its own resolution path then.
             data={
-                "video_id": best.video_id,
+                "video_id": video_id,
                 "fmt": fmt,
                 "abr_kbps": float(fmt.get("abr") or 0),
             },
         )
+
+    async def _resolve_video_id(self, spotify_track_id: str) -> str:
+        """Return the best-match YouTube video id for a Spotify track.
+
+        Caches per-instance so a resume that rehydrates ``StreamDetails`` and
+        drops ``data`` doesn't pay for Spotify metadata + YouTube Music search
+        again. The underlying yt-dlp extraction still runs fresh each call,
+        which keeps playable URLs ahead of their short expiration.
+        """
+        if cached := self._video_id_for_spotify.get(spotify_track_id):
+            return cached
+        sp_track_obj = await sp_track(spotify_track_id)
+        if not sp_track_obj.get("id"):
+            raise MediaNotFoundError(f"Spotify track {spotify_track_id} not found")
+        candidates = await ytm_search_candidates(sp_track_obj, limit=10)
+        if not candidates:
+            raise MediaNotFoundError(
+                f"No YouTube match for Spotify track {spotify_track_id} "
+                f"('{sp_track_obj.get('name')}')"
+            )
+        best = pick_best(sp_track_obj, candidates)
+        if not best:
+            raise MediaNotFoundError(
+                f"Could not rank a best YouTube match for Spotify track {spotify_track_id}"
+            )
+        self.logger.debug(
+            "Mixtape match: spotify=%s(%s) -> yt=%s(%s)",
+            sp_track_obj.get("name"),
+            spotify_track_id,
+            best.title,
+            best.video_id,
+        )
+        self._video_id_for_spotify[spotify_track_id] = best.video_id
+        return best.video_id
 
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: int = 0
     ) -> AsyncGenerator[bytes]:
         """Yield audio bytes for a track with bounded-Range chunking + retry.
 
-        See :func:`.helpers.stream_in_chunks` for the chunking/retry contract.
+        Prefers the pre-resolved ``fmt`` + ``video_id`` the first play of a
+        track hands over in ``streamdetails.data``. On a pause/resume that
+        drops ``data`` (``StreamDetails.data`` is ``serialize="omit"``), or
+        on a seek beyond what the current URL can serve, re-resolves the
+        video_id from the cache and extracts a fresh format. See
+        :func:`.helpers.stream_in_chunks` for the chunking/retry contract.
         """
         data = streamdetails.data or {}
-        fmt = data.get("fmt")
-        video_id = data.get("video_id")
-        if not isinstance(fmt, dict) or not video_id:
-            raise RuntimeError(
-                f"Cannot resume stream for {streamdetails.item_id} without "
-                "the original yt-dlp format dict and video_id"
+        fmt = data.get("fmt") if isinstance(data.get("fmt"), dict) else None
+        video_id = data.get("video_id") or None
+        if not video_id:
+            video_id = await self._resolve_video_id(streamdetails.item_id)
+        if fmt is None:
+            fmt = await extract_stream_format(
+                video_id,
+                po_token_server_url=self.po_token_server_url or None,
             )
         start_byte = 0
         if seek_position > 0:
