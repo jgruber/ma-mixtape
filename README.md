@@ -2,8 +2,7 @@
 
 A Music Assistant community provider that reads Spotify's publicly accessible
 [open.spotify.com](https://open.spotify.com) web pages for playlists and
-metadata, then plays the matched tracks from YouTube using the same audio
-pipeline as the [Boombox](https://github.com/jgruber/ma-boombox) provider.
+metadata, then plays the matched tracks from YouTube via `yt-dlp`.
 
 **Mixtape never streams audio from Spotify itself.** It only reads Spotify's
 public web pages for discovery. All playback is served by YouTube through
@@ -20,9 +19,8 @@ tracks through YouTube.
 - Open a Spotify playlist, album, or track URL and resolve it against Spotify's
   public web pages.
 - For each track, find the closest matching YouTube video using an additive
-  scoring heuristic ported from the spotube project.
-- Play the matched audio from YouTube via `yt-dlp` and the Boombox audio
-  pipeline.
+  scoring heuristic (see `mixtape/matcher.py`).
+- Play the matched audio from YouTube via `yt-dlp`.
 
 ## What Mixtape does not do
 
@@ -39,12 +37,12 @@ Custom Provider Installer plugin by pointing at this repository.
 
 ### Dependencies
 
-Mixtape shares its YouTube audio pipeline with Boombox. Playing YouTube audio
-on a modern logged-out YouTube session requires a PO Token, which is served by
-the **YT Music PO Token Generator** add-on. Install that add-on from the
-official Music Assistant add-on repository before installing Mixtape; the
-default PO token server URL (`http://127.0.0.1:4416`) points at it and needs no
-further configuration.
+Mixtape resolves and streams YouTube audio through `yt-dlp`. Playing YouTube
+audio on a modern logged-out YouTube session requires a PO Token, which is
+served by the **YT Music PO Token Generator** add-on. Install that add-on
+from the official Music Assistant add-on repository before installing
+Mixtape; the default PO token server URL (`http://127.0.0.1:4416`) points at
+it and needs no further configuration.
 
 Python requirements install from the manifest:
 
@@ -67,7 +65,7 @@ For each Spotify track, Mixtape:
 
 1. Asks YouTube Music for up to ten candidate videos using the query
    `<primary artist> <track name>`.
-2. Scores each candidate with the spotube algorithm (co-artist match, title
+2. Scores each candidate with an additive heuristic (co-artist match, title
    match, `official video`/`official audio` labels, combined bonuses).
 3. Picks the highest-scoring candidate and resolves its audio stream through
    `yt-dlp`.
@@ -91,8 +89,7 @@ album, playlist, or artist. Both shapes are accepted:
   album or playlist URL instead.
 - The YouTube match is a best-effort heuristic. A track with an unusual title,
   unusual spelling, or a cover rendition may land on the wrong video; the
-  spotube scoring heuristic has been tuned to minimise this but cannot
-  eliminate it.
+  scoring heuristic has been tuned to minimise this but cannot eliminate it.
 - When YouTube restricts a track regionally, playback may fail even when
   Spotify shows the track as available.
 
@@ -108,9 +105,6 @@ Help with Music Assistant itself is at the
 
 ## Credits
 
-- [spotube](https://github.com/team-spotube/spotube) — the additive matching
-  heuristic that picks the best YouTube video for a given Spotify track is
-  ported from spotube's `rankResults()`.
 - [spotapi](https://pypi.org/project/spotapi/) — the Python client that talks
   to Spotify's public open.spotify.com pages.
 
