@@ -84,6 +84,140 @@ from .parsers import (
     parse_track,
 )
 
+# --- Transitional shim: shareable-URL bug fix for hosts that haven't picked
+# up the upstream fix yet. Upstream's ``_search_shareable_url`` hardcodes a
+# whitelist that only lets a provider whose own domain matches the URL's
+# service resolve it, which locks Mixtape (and every other stand-in
+# provider) out of pasted-URL search. The fork at
+# github.com/jgruber/music-assistant-server@b239ba4 carries the real fix; on
+# any MA core that already has it, this shim detects the presence of
+# ``MusicProvider.claims_shareable_url`` and returns without touching
+# anything. On pre-fix cores, it installs the same per-provider claim path.
+def _install_shareable_url_shim() -> None:
+    from music_assistant.models.music_provider import (
+        MusicProvider as _MP,
+    )
+    if hasattr(_MP, "claims_shareable_url"):
+        return  # fork fix already present
+
+    from music_assistant.constants import (
+        PROVIDERS_WITH_SHAREABLE_URLS as _LEGACY_WHITELIST,
+    )
+    from music_assistant.controllers.music import controller as _c
+    from music_assistant.helpers.uri import parse_uri as _parse_uri
+    from music_assistant_models.errors import (
+        InvalidProviderID as _InvalidID,
+    )
+    from music_assistant_models.errors import (
+        InvalidProviderURI as _InvalidURI,
+    )
+    from music_assistant_models.errors import (
+        MusicAssistantError as _MAError,
+    )
+    from music_assistant_models.media_items import (
+        SearchResults as _SearchResults,
+    )
+
+    async def _base_claims(self, url_or_uri):
+        if self.domain not in _LEGACY_WHITELIST:
+            return None
+        try:
+            media_type, provider_domain, item_id = await _parse_uri(
+                url_or_uri, validate_id=True
+            )
+        except _MAError:
+            return None
+        if provider_domain != self.domain:
+            return None
+        return media_type, item_id
+
+    _MP.claims_shareable_url = _base_claims
+
+    async def _patched_search_shareable_url(
+        self, search_query, media_types=None, providers=None
+    ):
+        if media_types is None:
+            media_types = list(MediaType)
+        requested = set(providers) if providers is not None else None
+        seen = set()
+        claimants = []
+        any_in_scope = False
+        for provider in self.mass.providers:
+            if not isinstance(provider, _MP):
+                continue
+            if requested is not None and (
+                provider.instance_id not in requested
+                and provider.domain not in requested
+            ):
+                continue
+            any_in_scope = True
+            try:
+                claim = await provider.claims_shareable_url(search_query)
+            except _MAError as err:
+                self.logger.warning(
+                    "Provider %s could not evaluate %r: %s",
+                    provider.instance_id,
+                    search_query,
+                    err,
+                )
+                continue
+            if claim is None:
+                continue
+            key = (provider.domain, claim[0], claim[1])
+            if key in seen:
+                continue
+            seen.add(key)
+            claimants.append((provider, claim[0], claim[1]))
+
+        if not claimants:
+            try:
+                await _parse_uri(search_query, validate_id=True)
+            except _InvalidURI:
+                return None
+            except _InvalidID as err:
+                self.logger.warning("%s", str(err))
+                return _SearchResults()
+            return _SearchResults() if any_in_scope else None
+
+        results = _SearchResults()
+        buckets = {
+            MediaType.ARTIST: results.artists,
+            MediaType.ALBUM: results.albums,
+            MediaType.TRACK: results.tracks,
+            MediaType.PLAYLIST: results.playlists,
+            MediaType.AUDIOBOOK: results.audiobooks,
+            MediaType.PODCAST: results.podcasts,
+            MediaType.RADIO: results.radio,
+        }
+        for provider, media_type, item_id in claimants:
+            if media_type not in media_types:
+                continue
+            bucket = buckets.get(media_type)
+            if bucket is None:
+                continue
+            try:
+                item = await self.get_item(
+                    media_type=media_type,
+                    item_id=item_id,
+                    provider_instance_id_or_domain=provider.instance_id,
+                )
+            except _MAError as err:
+                self.logger.warning(
+                    "Provider %s could not resolve shareable URL %s: %s",
+                    provider.instance_id,
+                    search_query,
+                    err,
+                )
+                continue
+            bucket.append(item)
+        return results
+
+    _c.MusicController._search_shareable_url = _patched_search_shareable_url
+
+
+_install_shareable_url_shim()
+
+
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
