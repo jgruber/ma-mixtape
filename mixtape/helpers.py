@@ -535,6 +535,34 @@ def _get_yt_dlp() -> Any:
     return _YT_DLP_MOD
 
 
+def installed_ytdlp_version() -> str:
+    """Return the version of the currently-loaded yt-dlp, or ``""`` if not importable."""
+    try:
+        return str(_get_yt_dlp().version.__version__)
+    except Exception:  # noqa: BLE001 - a broken yt-dlp install is the exact case the updater fixes
+        return ""
+
+
+async def pypi_latest_version(http_session: aiohttp.ClientSession, project: str) -> str | None:
+    """
+    Return the latest release version of a PyPI project, or ``None`` on error.
+
+    One small GET to the PyPI JSON API. The response is ~50 KiB and PyPI serves
+    it with a sensible cache header, so even a daily call is near-free. Called
+    only from the yt-dlp updater's idle loop.
+    """
+    try:
+        async with http_session.get(
+            f"https://pypi.org/pypi/{project}/json", timeout=aiohttp.ClientTimeout(total=15)
+        ) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+    except TimeoutError, aiohttp.ClientError, ValueError:
+        return None
+    version = data.get("info", {}).get("version")
+    return str(version) if version else None
+
+
 # yt-dlp player_client preference order. The entries are ordered by how well
 # their format URLs behave with ffmpeg's default open-ended Range request;
 # ios_producer (added in yt-dlp 2026.11.23) is used first, with tv_simply and

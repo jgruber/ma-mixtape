@@ -31,17 +31,25 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import re
+import shutil
+import subprocess
+import sys
 import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from contextlib import suppress
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, urlparse
 
+import aiohttp
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
     MediaType,
+    PlaybackState,
     ProviderFeature,
     StreamType,
 )
@@ -65,10 +73,13 @@ from music_assistant.models.music_provider import MusicProvider
 from .constants import (
     CONF_MARKET,
     CONF_PO_TOKEN_SERVER_URL,
+    CONF_YTDLP_AUTO_UPDATE,
     DEFAULT_PO_TOKEN_SERVER_URL,
 )
 from .helpers import (
     extract_stream_format,
+    installed_ytdlp_version,
+    pypi_latest_version,
     sp_album,
     sp_artist,
     sp_artist_albums,
@@ -130,10 +141,26 @@ async def setup(
 class MixtapeProvider(MusicProvider):
     """Reads Spotify's public web catalog; plays each track via YouTube and yt-dlp."""
 
+    _ytdlp_updater_task: asyncio.Task[None] | None = None
+
+    # Daily yt-dlp PyPI check; YouTube rotates its client interface regularly
+    # and yt-dlp ships updates to keep up, so staying on the latest release
+    # keeps playback reliable on direct installs.
+    _YTDLP_UPDATE_INTERVAL_S = 24 * 60 * 60
+    # How long to wait for an idle moment once an upgrade is pending before
+    # giving up this cycle. Prevents a stuck-restart loop if someone leaves a
+    # radio station playing 24/7; the next day's cycle tries again.
+    _YTDLP_IDLE_TIMEOUT_S = 6 * 60 * 60
+
     @property
     def is_streaming_provider(self) -> bool:
         """Mixtape plays each track fresh from YouTube; nothing is downloaded locally."""
         return True
+
+    @property
+    def ytdlp_auto_update(self) -> bool:
+        """Whether the daily yt-dlp auto-upgrade task is enabled."""
+        return bool(self.config.get_value(CONF_YTDLP_AUTO_UPDATE))
 
     @property
     def market(self) -> str:
@@ -159,13 +186,25 @@ class MixtapeProvider(MusicProvider):
         return value
 
     async def loaded_in_mass(self) -> None:
-        """Initialise per-instance caches."""
+        """Initialise per-instance caches and start the yt-dlp updater."""
         self._album_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         # Spotify-track-id → best-match YouTube video_id. Populated by
         # ``get_stream_details`` and consulted by ``get_audio_stream`` on
         # resume/seek, because ``StreamDetails.data`` is marked
         # ``serialize="omit"`` and does not survive serialization.
         self._video_id_for_spotify: dict[str, str] = {}
+        self._ytdlp_updater_task = asyncio.create_task(
+            self._ytdlp_updater(),
+            name=f"mixtape.{self.instance_id}.ytdlp_updater",
+        )
+
+    async def unload(self, is_removed: bool = False) -> None:  # noqa: FBT001,FBT002 - MA framework callback signature
+        """Cancel the background yt-dlp-updater task on unload."""
+        task = self._ytdlp_updater_task
+        if task and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
     async def _cached_sp_album(self, album_id: str) -> dict[str, Any]:
         """
@@ -214,6 +253,21 @@ class MixtapeProvider(MusicProvider):
                     "this at the default. Mixtape and Boombox can share the "
                     "same token server. Without a PO token server, YouTube "
                     "returns no playable formats and track playback fails."
+                ),
+            ),
+            ConfigEntry(
+                key=CONF_YTDLP_AUTO_UPDATE,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=True,
+                required=False,
+                label="Auto-update yt-dlp daily",
+                description=(
+                    "Check PyPI once a day and upgrade yt-dlp to the latest "
+                    "stable release when no player is active. YouTube's "
+                    "client interface evolves on a regular cadence and yt-dlp "
+                    "ships updates to keep up, so staying on the latest release "
+                    "keeps playback reliable. Turn off if you need to pin to "
+                    "the currently-installed version."
                 ),
             ),
         )
@@ -555,3 +609,134 @@ class MixtapeProvider(MusicProvider):
             )
             for chart in charts
         ]
+
+    # ---------------- yt-dlp auto-update ----------------
+
+    def _any_player_playing(self) -> bool:
+        """
+        Return True if any registered player is in ``PLAYING`` state.
+
+        ``PAUSED`` and ``IDLE`` both count as idle for the updater: a paused
+        queue isn't holding open an audio session with us, and a restart
+        resumes the queue from the current track on the player's end.
+        """
+        for player in self.mass.players.iter_players():
+            if player.playback_state == PlaybackState.PLAYING:
+                return True
+        return False
+
+    async def _wait_until_idle(self, timeout_s: float) -> bool:
+        """Poll until no player is playing, or timeout. Returns True on idle."""
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while asyncio.get_running_loop().time() < deadline:
+            if not self._any_player_playing():
+                return True
+            await asyncio.sleep(60)
+        return False
+
+    async def _request_supervisor_restart(self) -> bool:
+        """
+        Ask HA Supervisor to restart this add-on. Returns True on 2xx.
+
+        The add-on container exposes ``SUPERVISOR_TOKEN`` and reaches the
+        Supervisor at ``http://supervisor``. ``addons/self/restart`` is the
+        documented path; the caller is expected to have gated it on
+        :meth:`_any_player_playing` already. Outside the HA add-on (dev
+        container, bare venv) the token is absent and this method is a
+        no-op — the user restarts MA manually to pick up the new yt-dlp.
+        """
+        token = os.environ.get("SUPERVISOR_TOKEN")
+        if not token:
+            self.logger.warning(
+                "yt-dlp upgraded but SUPERVISOR_TOKEN is unset; a human needs "
+                "to restart Music Assistant to load the new version"
+            )
+            return False
+        try:
+            async with self.mass.http_session.post(
+                "http://supervisor/addons/self/restart",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if 200 <= resp.status < 300:
+                    return True
+                self.logger.warning("Supervisor restart request returned HTTP %s", resp.status)
+                return False
+        except (TimeoutError, aiohttp.ClientError) as err:
+            self.logger.warning("Supervisor restart request failed: %s", err)
+            return False
+
+    def _run_uv_upgrade(self) -> tuple[bool, str]:
+        """Blocking ``uv pip install --upgrade yt-dlp``. Returns (ok, output)."""
+        # Prefer the uv binary next to the current Python interpreter (the
+        # add-on layout bakes it there); fall back to the system PATH so
+        # non-addon installs (devcontainer, bare venv) still work.
+        venv_uv = Path(sys.executable).parent / "uv"
+        uv = str(venv_uv) if venv_uv.exists() else shutil.which("uv")
+        if not uv:
+            return False, "uv not found on PATH or alongside the Python interpreter"
+        try:
+            result = subprocess.run(  # noqa: S603 - fixed arg list, no shell
+                [uv, "pip", "install", "--upgrade", "--python", sys.executable, "yt-dlp"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except subprocess.CalledProcessError as err:
+            return False, f"returncode {err.returncode}; stderr: {err.stderr}"
+        except subprocess.TimeoutExpired:
+            return False, "uv pip install timed out after 300s"
+        return True, result.stdout + result.stderr
+
+    async def _ytdlp_updater(self) -> None:
+        """
+        Daily: check PyPI, upgrade yt-dlp when a newer release is out, restart.
+
+        The restart is gated on idle so a playlist in progress is never
+        interrupted. On a day where idle never arrives within the timeout, the
+        upgrade simply happens tomorrow (or whenever playback stops).
+        """
+        while True:
+            try:
+                await asyncio.sleep(self._YTDLP_UPDATE_INTERVAL_S)
+                if not self.ytdlp_auto_update:
+                    continue
+                installed = installed_ytdlp_version()
+                latest = await pypi_latest_version(self.mass.http_session, "yt-dlp")
+                if not installed or not latest:
+                    self.logger.debug(
+                        "yt-dlp updater: skipped (installed=%r, latest=%r)",
+                        installed,
+                        latest,
+                    )
+                    continue
+                if latest == installed:
+                    self.logger.debug("yt-dlp updater: already on latest (%s)", installed)
+                    continue
+                self.logger.info(
+                    "yt-dlp %s available; running on %s; waiting for idle to upgrade",
+                    latest,
+                    installed,
+                )
+                if not await self._wait_until_idle(self._YTDLP_IDLE_TIMEOUT_S):
+                    self.logger.info(
+                        "yt-dlp updater: idle window never arrived; will retry on next cycle"
+                    )
+                    continue
+                ok, output = await asyncio.to_thread(self._run_uv_upgrade)
+                if not ok:
+                    self.logger.warning("yt-dlp upgrade failed: %s", output)
+                    continue
+                # yt-dlp is already imported; the new code only takes effect
+                # after the process restarts.
+                self.logger.info(
+                    "yt-dlp upgraded; requesting Supervisor restart to activate the new version"
+                )
+                await self._request_supervisor_restart()
+                # If the restart is honored, the task is cancelled with the
+                # provider; otherwise fall through and try again tomorrow.
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.logger.exception("yt-dlp updater cycle failed")
