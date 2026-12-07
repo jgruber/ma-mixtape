@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 CONF_MARKET = "market"
-CONF_PO_TOKEN_SERVER_URL = "po_token_server_url"
+CONF_PO_TOKEN_SERVER_URL = "po_token_server_url"  # noqa: S105 - config key name, not a credential
 
 # bgutil-ytdlp-pot-provider's addon (ytm_po_token_generator) runs with
 # host_network, so it is reachable from this add-on's container at
 # localhost:4416. Expose as the default; an empty value disables the PO
 # path and stream extraction will fail on current YouTube clients.
-DEFAULT_PO_TOKEN_SERVER_URL = "http://127.0.0.1:4416"
+DEFAULT_PO_TOKEN_SERVER_URL = "http://127.0.0.1:4416"  # noqa: S105 - URL default, not a credential
 
 # Base URL for Spotify's public catalog pages. Used by the parsers when
 # building provider-mapping URLs for the Music Assistant UI.

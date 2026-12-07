@@ -27,7 +27,7 @@ import logging
 import re
 import urllib.parse
 from collections.abc import AsyncGenerator, Callable
-from typing import Any
+from typing import Any, cast
 
 import aiohttp
 import spotapi
@@ -48,7 +48,8 @@ def _id_from_uri(uri: str | None) -> str:
 
 
 def _norm_image_sources(sources: Any) -> list[dict[str, Any]]:
-    """spotapi's `Sources` list (url/height/width) -> flat dicts, biggest first.
+    """
+    Spotapi's `Sources` list (url/height/width) -> flat dicts, biggest first.
 
     Width and height may be ``None`` on some surfaces (playlist header images);
     fall back to 0 so sort is stable.
@@ -69,7 +70,8 @@ def _norm_image_sources(sources: Any) -> list[dict[str, Any]]:
 
 
 def _norm_artist_items(items: Any) -> list[dict[str, Any]]:
-    """`Artists.items` / `FirstArtistGroup.items` -> ``[{id, name}, ...]``.
+    """
+    `Artists.items` / `FirstArtistGroup.items` -> ``[{id, name}, ...]``.
 
     Search `Track.artists.items[i]` is an ``ArtistItem`` with only ``uri`` +
     ``profile`` (no ``id``); detail `TrackDetails.first_artist.items[i]` is a
@@ -149,7 +151,8 @@ def _norm_track_from_details(t: Any) -> dict[str, Any]:
 
 
 def _norm_track_from_album_track(t: Any, album_dict: dict[str, Any] | None) -> dict[str, Any]:
-    """Normalise an `AlbumTrack` (from `get_album_tracks`) to Web-API shape.
+    """
+    Normalise an `AlbumTrack` (from `get_album_tracks`) to Web-API shape.
 
     ``AlbumTrack`` carries disc + track number but no inline album; the caller
     threads through the album dict from `get_album` so each track knows which
@@ -281,7 +284,8 @@ def _norm_artist_from_details(a: Any) -> dict[str, Any]:
 
 
 def _norm_playlist_from_details(p: Any, tracks: list[dict[str, Any]]) -> dict[str, Any]:
-    """Normalise a `PlaylistDetails` (from `get_playlist`) to Web-API shape.
+    """
+    Normalise a `PlaylistDetails` (from `get_playlist`) to Web-API shape.
 
     Playlist images live at ``images.items[i].sources`` — one ``ImageItem`` per
     extracted colour/crop. Take the first one's source list; biggest ends up
@@ -393,7 +397,8 @@ async def sp_artist(artist_id: str) -> dict[str, Any]:
 
 
 async def sp_similar_tracks(track_id: str, limit: int = 25) -> list[dict[str, Any]]:
-    """Return tracks similar to the given Spotify track.
+    """
+    Return tracks similar to the given Spotify track.
 
     Spotify exposes a per-track "radio" in its anonymous web catalog: a
     dynamically generated playlist seeded from one track. We ask for that
@@ -422,13 +427,15 @@ async def sp_similar_tracks(track_id: str, limit: int = 25) -> list[dict[str, An
 
 
 async def sp_charts() -> list[dict[str, str]]:
-    """Return Spotify's public editorial charts as ``[{id, name}, ...]``.
+    """
+    Return Spotify's public editorial charts as ``[{id, name}, ...]``.
 
     The anonymous web catalog exposes a small fixed set of chart playlists
     (Top 50 Global/USA, Today's Top Hits, ...) and nothing else by way of
     curated browse. ``list_charts`` is synchronous in spotapi 2.x, so we
     hop it onto a worker thread to keep the event loop responsive.
     """
+
     def _run() -> list[dict[str, str]]:
         out: list[dict[str, str]] = []
         for c in spotapi.Public.list_charts():
@@ -457,7 +464,6 @@ async def sp_artist_albums(artist_id: str, limit: int = 50) -> list[dict[str, An
     return out
 
 
-
 # ---------------- YouTube Music search (unchanged from the v1 code path) ----------------
 
 
@@ -468,9 +474,8 @@ def _normalise_track_name(name: str) -> str:
     return _PAREN_RE.sub(" ", name).strip()
 
 
-async def ytm_search_candidates(
-    spotify_track: dict[str, Any], limit: int = 10
-) -> list[Candidate]:
+async def ytm_search_candidates(spotify_track: dict[str, Any], limit: int = 10) -> list[Candidate]:
+    """Search YouTube Music for playback candidates for a given Spotify track."""
     name = _normalise_track_name(spotify_track.get("name") or "")
     artists = [a.get("name") for a in (spotify_track.get("artists") or []) if a.get("name")]
     primary_artist = artists[0] if artists else ""
@@ -485,9 +490,7 @@ async def ytm_search_candidates(
             if not vid:
                 continue
             channel_artists = tuple(
-                (a.get("name") or "").casefold()
-                for a in (r.get("artists") or [])
-                if a.get("name")
+                (a.get("name") or "").casefold() for a in (r.get("artists") or []) if a.get("name")
             )
             duration = r.get("duration_seconds")
             if duration is None and isinstance(r.get("duration"), str):
@@ -526,7 +529,7 @@ _YT_DLP_MOD: Any = None
 
 def _get_yt_dlp() -> Any:
     """Import yt_dlp lazily — the module is heavy and only needed at playback time."""
-    global _YT_DLP_MOD
+    global _YT_DLP_MOD  # noqa: PLW0603 - module-level lazy-import cache
     if _YT_DLP_MOD is None:
         _YT_DLP_MOD = importlib.import_module("yt_dlp")
     return _YT_DLP_MOD
@@ -541,15 +544,17 @@ _CLIENT_CASCADE_WITH_PO: tuple[str, ...] = ("ios_producer", "tv_simply")
 _CLIENT_CASCADE_NO_PO: tuple[str, ...] = ("ios_producer", "tv_simply", "mweb")
 
 
-async def extract_stream_format(
+async def extract_stream_format(  # noqa: PLR0913 - audio-stream resolution has many knobs; each has one clear purpose, so splitting hurts readability
     video_id: str,
     quality: str = "best",
     po_token_server_url: str | None = None,
+    *,
     verbose: bool = False,
     exclude_clients: tuple[str, ...] = (),
     prefer_client: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve the best audio stream for a YouTube videoId.
+    """
+    Resolve the best audio stream for a YouTube videoId.
 
     Returns the yt-dlp format dict for the chosen stream (keys: url, abr, asr,
     audio_channels, audio_ext, ...). The caller is responsible for consuming
@@ -568,8 +573,7 @@ async def extract_stream_format(
             clients.append(c)
     if not clients:
         raise RuntimeError(
-            f"No player_client left to try for {video_id} "
-            f"(excluded: {', '.join(exclude_clients)})"
+            f"No player_client left to try for {video_id} (excluded: {', '.join(exclude_clients)})"
         )
 
     def _run() -> dict[str, Any]:
@@ -597,20 +601,21 @@ async def extract_stream_format(
             fmt = next(selector({"formats": info["formats"]}), None)
             if not fmt:
                 raise RuntimeError(f"No playable audio format for {video_id}")
-            return fmt
+            return cast("dict[str, Any]", fmt)
 
     return await asyncio.to_thread(_run)
 
 
 def picked_client_of(fmt: dict[str, Any]) -> str:
     """Return the googlevideo URL's ``c=`` tag for a resolved format."""
-    return urllib.parse.parse_qs(urllib.parse.urlparse(fmt.get("url", "")).query).get(
-        "c", ["?"]
-    )[0]
+    return str(
+        urllib.parse.parse_qs(urllib.parse.urlparse(fmt.get("url", "")).query).get("c", ["?"])[0]
+    )
 
 
 def ytdlp_client_for_url_tag(url_tag: str) -> str | None:
-    """Translate a googlevideo ``c=`` tag to yt-dlp's ``player_client`` key.
+    """
+    Translate a googlevideo ``c=`` tag to yt-dlp's ``player_client`` key.
 
     YouTube's InnerTube client-name and yt-dlp's player_client key don't line
     up by casefolding; walk ``INNERTUBE_CLIENTS`` at runtime so new clients
@@ -619,14 +624,12 @@ def ytdlp_client_for_url_tag(url_tag: str) -> str | None:
     if not url_tag or url_tag == "?":
         return None
     try:
-        innertube_clients = _get_yt_dlp().extractor.youtube._base.INNERTUBE_CLIENTS
-    except (AttributeError, ImportError):
+        innertube_clients = _get_yt_dlp().extractor.youtube._base.INNERTUBE_CLIENTS  # noqa: SLF001 - yt_dlp exposes INNERTUBE_CLIENTS only on the private _base submodule
+    except AttributeError, ImportError:
         return None
     target = url_tag.upper()
     for key, cfg in innertube_clients.items():
-        client_name = (
-            ((cfg.get("INNERTUBE_CONTEXT") or {}).get("client") or {}).get("clientName")
-        )
+        client_name = ((cfg.get("INNERTUBE_CONTEXT") or {}).get("client") or {}).get("clientName")
         if client_name and str(client_name).upper() == target:
             return str(key)
     return None
@@ -636,7 +639,7 @@ def ytdlp_client_for_url_tag(url_tag: str) -> str | None:
 _STREAM_CHUNK_BYTES = 1 << 20
 
 
-async def stream_in_chunks(
+async def stream_in_chunks(  # noqa: C901, PLR0912, PLR0913, PLR0915 - the client-cascade retry loop is one state machine; splitting it would scatter the invariant across helpers
     http_session: aiohttp.ClientSession,
     video_id: str,
     fmt: dict[str, Any],
@@ -648,7 +651,8 @@ async def stream_in_chunks(
     on_client_change: Callable[[str], None] | None = None,
     logger: logging.Logger | None = None,
 ) -> AsyncGenerator[bytes]:
-    """Yield the audio bytes of ``video_id`` with bounded ``Range`` requests.
+    """
+    Yield the audio bytes of ``video_id`` with bounded ``Range`` requests.
 
     Mirrors the Boombox implementation: ``Range: bytes=START-END`` reads with
     a cascade re-extract on 403 or transient failure mid-stream. Resumes at
@@ -717,10 +721,9 @@ async def stream_in_chunks(
                     if winner_key:
                         try:
                             on_client_change(winner_key)
-                        except Exception:  # noqa: BLE001
+                        except Exception:
                             log.exception(
-                                "on_client_change callback raised for %s; "
-                                "continuing stream",
+                                "on_client_change callback raised for %s; continuing stream",
                                 winner_key,
                             )
                         change_reported = True

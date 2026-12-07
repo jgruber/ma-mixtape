@@ -16,8 +16,9 @@ Scoring per candidate (summed):
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 _OFFICIAL_RE = re.compile(
     r"\bofficial\s*(?:video|audio|music\s*video|lyric\s*video|visualizer)\b",
@@ -27,7 +28,8 @@ _OFFICIAL_RE = re.compile(
 
 @dataclass(frozen=True)
 class Candidate:
-    """A YouTube match candidate normalised for scoring.
+    """
+    A YouTube match candidate normalised for scoring.
 
     `channel_artists` is a tuple of lowercased names of the artists YouTube
     attributes the video to (one entry for a single-artist track, several for
@@ -74,10 +76,9 @@ def score_candidate(spotify_track: dict[str, Any], candidate: Candidate) -> int:
     return score
 
 
-def pick_best(
-    spotify_track: dict[str, Any], candidates: Iterable[Candidate]
-) -> Candidate | None:
-    """Return the highest-scored candidate, de-duplicated by video_id.
+def pick_best(spotify_track: dict[str, Any], candidates: Iterable[Candidate]) -> Candidate | None:
+    """
+    Return the highest-scored candidate, de-duplicated by video_id.
 
     Ties break on video_id (lexicographic ascending), which makes the pick
     deterministic across runs even when the upstream search returns
@@ -91,9 +92,7 @@ def pick_best(
             continue
         seen.add(c.video_id)
         s = score_candidate(spotify_track, c)
-        if s > best_score or (
-            s == best_score and best is not None and c.video_id < best.video_id
-        ):
+        if s > best_score or (s == best_score and best is not None and c.video_id < best.video_id):
             best_score = s
             best = c
     return best

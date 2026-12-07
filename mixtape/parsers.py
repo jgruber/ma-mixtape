@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from music_assistant_models.enums import AlbumType, ContentType, ImageType, MediaType
@@ -37,7 +38,7 @@ def parse_images(instance_id: str, images: list[dict[str, Any]]) -> UniqueList[M
     """Convert Spotify's images array to MediaItemImage list, biggest first."""
     out: UniqueList[MediaItemImage] = UniqueList()
     seen: set[str] = set()
-    for img in sorted(images or [], key=lambda i: (i.get("width") or 0), reverse=True):
+    for img in sorted(images or [], key=lambda i: i.get("width") or 0, reverse=True):
         url = img.get("url") or ""
         if not url or url in seen:
             continue
@@ -61,6 +62,7 @@ def parse_images(instance_id: str, images: list[dict[str, Any]]) -> UniqueList[M
 
 
 def parse_artist(instance_id: str, domain: str, obj: dict[str, Any]) -> Artist:
+    """Build a MA Artist from a raw Spotify artist dict."""
     if not obj.get("id"):
         raise ValueError("Spotify artist has no id")
     artist = Artist(
@@ -72,7 +74,8 @@ def parse_artist(instance_id: str, domain: str, obj: dict[str, Any]) -> Artist:
                 item_id=str(obj["id"]),
                 provider_domain=domain,
                 provider_instance=instance_id,
-                url=obj.get("external_urls", {}).get("spotify") or f"{SPOTIFY_URL}/artist/{obj['id']}",
+                url=obj.get("external_urls", {}).get("spotify")
+                or f"{SPOTIFY_URL}/artist/{obj['id']}",
             )
         },
     )
@@ -95,6 +98,7 @@ def _album_type(obj: dict[str, Any]) -> AlbumType:
 
 
 def parse_album(instance_id: str, domain: str, obj: dict[str, Any]) -> Album:
+    """Build a MA Album from a raw Spotify album dict."""
     if not obj.get("id"):
         raise ValueError("Spotify album has no id")
     album = Album(
@@ -106,7 +110,8 @@ def parse_album(instance_id: str, domain: str, obj: dict[str, Any]) -> Album:
                 item_id=str(obj["id"]),
                 provider_domain=domain,
                 provider_instance=instance_id,
-                url=obj.get("external_urls", {}).get("spotify") or f"{SPOTIFY_URL}/album/{obj['id']}",
+                url=obj.get("external_urls", {}).get("spotify")
+                or f"{SPOTIFY_URL}/album/{obj['id']}",
             )
         },
         album_type=_album_type(obj),
@@ -118,17 +123,16 @@ def parse_album(instance_id: str, domain: str, obj: dict[str, Any]) -> Album:
     if rd := obj.get("release_date"):
         # Either an official-API-style date string ("2023-01-15"), or the year number
         # ("1969") that our spotapi normaliser produces. First 4 chars cover both.
-        try:
+        with contextlib.suppress(ValueError):
             album.year = int(str(rd)[:4])
-        except ValueError:
-            pass
     if label := obj.get("label"):
         album.metadata.label = label
     return album
 
 
 def parse_track(instance_id: str, domain: str, obj: dict[str, Any]) -> Track:
-    """Parse a Spotify track object.
+    """
+    Parse a Spotify track object.
 
     Handles both the standalone track shape and the "playlist item" wrapper
     (where the actual track sits under ``item['track']``).
@@ -150,7 +154,8 @@ def parse_track(instance_id: str, domain: str, obj: dict[str, Any]) -> Track:
                 provider_domain=domain,
                 provider_instance=instance_id,
                 available=obj.get("is_playable", True),
-                url=obj.get("external_urls", {}).get("spotify") or f"{SPOTIFY_URL}/track/{obj['id']}",
+                url=obj.get("external_urls", {}).get("spotify")
+                or f"{SPOTIFY_URL}/track/{obj['id']}",
                 # Streaming goes through YouTube/yt-dlp at get_stream_details time;
                 # Spotify's track entity itself has no streamable format.
                 audio_format=AudioFormat(content_type=ContentType.UNKNOWN),
@@ -162,24 +167,22 @@ def parse_track(instance_id: str, domain: str, obj: dict[str, Any]) -> Track:
     if duration_ms := obj.get("duration_ms"):
         track.duration = int(duration_ms / 1000)
     if artists := obj.get("artists"):
-        track.artists = UniqueList(
-            _artist_mapping(instance_id, a) for a in artists if a.get("id")
-        )
+        track.artists = UniqueList(_artist_mapping(instance_id, a) for a in artists if a.get("id"))
     if not track.artists:
         raise ValueError("Spotify track has no resolvable artists")
-    if album := obj.get("album"):
-        if album.get("id"):
-            track.album = _item_mapping(
-                instance_id, MediaType.ALBUM, str(album["id"]), album.get("name") or ""
-            )
-            if images := album.get("images"):
-                track.metadata.images = parse_images(instance_id, images)
+    if (album := obj.get("album")) and album.get("id"):
+        track.album = _item_mapping(
+            instance_id, MediaType.ALBUM, str(album["id"]), album.get("name") or ""
+        )
+        if images := album.get("images"):
+            track.metadata.images = parse_images(instance_id, images)
     if "explicit" in obj:
         track.metadata.explicit = obj["explicit"]
     return track
 
 
 def parse_playlist(instance_id: str, domain: str, obj: dict[str, Any]) -> Playlist:
+    """Build a MA Playlist from a raw Spotify playlist dict."""
     if not obj.get("id"):
         raise ValueError("Spotify playlist has no id")
     playlist = Playlist(
@@ -191,7 +194,8 @@ def parse_playlist(instance_id: str, domain: str, obj: dict[str, Any]) -> Playli
                 item_id=str(obj["id"]),
                 provider_domain=domain,
                 provider_instance=instance_id,
-                url=obj.get("external_urls", {}).get("spotify") or f"{SPOTIFY_URL}/playlist/{obj['id']}",
+                url=obj.get("external_urls", {}).get("spotify")
+                or f"{SPOTIFY_URL}/playlist/{obj['id']}",
             )
         },
         # client_credentials auth can't edit anyone's playlists; stay read-only.

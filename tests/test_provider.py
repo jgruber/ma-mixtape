@@ -1,4 +1,5 @@
-"""Tests of the provider, loaded by a real server.
+"""
+Tests of the provider, loaded by a real server.
 
 Mixtape reads Spotify's public catalog and streams audio from YouTube via
 yt-dlp. The YouTube playback leg requires a PO Token sidecar that is not
