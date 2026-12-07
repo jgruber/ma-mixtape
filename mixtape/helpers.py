@@ -592,7 +592,6 @@ async def extract_stream_format(  # noqa: PLR0913 - audio-stream resolution has 
             "quiet": not verbose,
             "verbose": verbose,
             "extractor_args": extractor_args,
-            "remote_components": {"ejs:github"},
         }
         url = f"{YT_DOMAIN}/watch?" + urllib.parse.urlencode({"v": video_id})
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
