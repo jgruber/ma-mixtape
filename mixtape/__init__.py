@@ -8,9 +8,13 @@ streams audio from Spotify — Spotify's audio stream is a Premium service and
 is out of scope. For playback, each matched track is resolved on YouTube with
 yt-dlp and streamed from there.
 
-Pasted Spotify URLs or URIs in the search box short-circuit to a direct
-lookup, so e.g. ``https://open.spotify.com/playlist/37i9…`` resolves that
-playlist instead of a text search.
+Pasted Spotify URLs or URIs in the search box resolve directly to the
+item (e.g. ``https://open.spotify.com/playlist/37i9…`` returns that
+playlist) on Music Assistant servers that implement the per-provider
+``claims_shareable_url`` hook from
+https://github.com/music-assistant/server/pull/8724 . On servers without
+that hook, the URL text still runs through regular search and will not
+resolve to a specific item.
 
 Audio quality is whatever YouTube hands to an anonymous visitor — in practice
 an m4a (AAC) format at roughly 128 kbps VBR, which YouTube itself labels as
@@ -84,161 +88,6 @@ from .parsers import (
     parse_playlist,
     parse_track,
 )
-
-
-# --- Transitional shim: shareable-URL bug fix for hosts that haven't picked
-# up the upstream fix yet. Upstream's ``_search_shareable_url`` hardcodes a
-# whitelist that only lets a provider whose own domain matches the URL's
-# service resolve it, which locks Mixtape (and every other stand-in
-# provider) out of pasted-URL search. The fork at
-# github.com/jgruber/music-assistant-server@b239ba4 carries the real fix; on
-# any MA core that already has it, this shim detects the presence of
-# ``MusicProvider.claims_shareable_url`` and returns without touching
-# anything. On pre-fix cores, it installs the same per-provider claim path.
-def _install_shareable_url_shim() -> None:  # noqa: C901, PLR0915 - the shim is one indivisible piece: runtime-import gate, per-provider claim path, and controller monkey-patch share state and must stay together
-    """
-    Install the shareable-URL fix at runtime on MA cores that lack it.
-
-    Detects the presence of :meth:`MusicProvider.claims_shareable_url` on the
-    base class; if absent (pre-fix core), replaces the controller's
-    :meth:`_search_shareable_url` with the per-provider claim path the fix
-    introduces. All imports are deferred because we patch private MA
-    internals that are only loaded when the provider runs.
-    """
-    from music_assistant.models.music_provider import (  # noqa: PLC0415 - deferred: MA core only importable at provider-load time
-        MusicProvider,
-    )
-
-    if hasattr(MusicProvider, "claims_shareable_url"):
-        return  # fork fix already present
-
-    from music_assistant_models.errors import (  # noqa: PLC0415 - deferred
-        InvalidProviderID as _InvalidID,
-    )
-    from music_assistant_models.errors import (  # noqa: PLC0415 - deferred
-        InvalidProviderURI as _InvalidURI,
-    )
-    from music_assistant_models.errors import (  # noqa: PLC0415 - deferred
-        MusicAssistantError as _MAError,
-    )
-    from music_assistant_models.media_items import (  # noqa: PLC0415 - deferred
-        SearchResults as _SearchResults,
-    )
-
-    from music_assistant.constants import (  # noqa: PLC0415 - deferred
-        PROVIDERS_WITH_SHAREABLE_URLS as _LEGACY_WHITELIST,
-    )
-    from music_assistant.controllers.music import controller as _c  # noqa: PLC0415 - deferred
-    from music_assistant.helpers.uri import parse_uri as _parse_uri  # noqa: PLC0415 - deferred
-
-    async def _base_claims(self: Any, url_or_uri: str) -> tuple[MediaType, str] | None:
-        """Default claim: the legacy whitelist says this provider serves the URL."""
-        if self.domain not in _LEGACY_WHITELIST:
-            return None
-        try:
-            media_type, provider_domain, item_id = await _parse_uri(url_or_uri, validate_id=True)
-        except _MAError:
-            return None
-        if provider_domain != self.domain:
-            return None
-        return media_type, item_id
-
-    MusicProvider.claims_shareable_url = _base_claims  # type: ignore[attr-defined]
-
-    async def _patched_search_shareable_url(  # noqa: C901, PLR0912 - dispatcher across claimants is clearer as one function than as a split
-        self: Any,
-        search_query: str,
-        media_types: list[MediaType] | None = None,
-        providers: list[str] | None = None,
-    ) -> Any:
-        """Drop-in replacement for the pre-fix controller method; see the fix PR."""
-        if media_types is None:
-            media_types = list(MediaType)
-        requested = set(providers) if providers is not None else None
-        seen: set[tuple[str, MediaType, str]] = set()
-        claimants: list[tuple[Any, MediaType, str]] = []
-        any_in_scope = False
-        for provider in self.mass.providers:
-            if not isinstance(provider, MusicProvider):
-                continue
-            if requested is not None and (
-                provider.instance_id not in requested and provider.domain not in requested
-            ):
-                continue
-            any_in_scope = True
-            try:
-                claim = await provider.claims_shareable_url(search_query)  # type: ignore[attr-defined]  # method installed above on pre-fix cores; on patched cores we returned early
-            except _MAError as err:
-                self.logger.warning(
-                    "Provider %s could not evaluate %r: %s",
-                    provider.instance_id,
-                    search_query,
-                    err,
-                )
-                continue
-            if claim is None:
-                continue
-            key = (provider.domain, claim[0], claim[1])
-            if key in seen:
-                continue
-            seen.add(key)
-            claimants.append((provider, claim[0], claim[1]))
-
-        if not claimants:
-            try:
-                await _parse_uri(search_query, validate_id=True)
-            except _InvalidURI:
-                return None
-            except _InvalidID as err:
-                self.logger.warning("%s", str(err))
-                return _SearchResults()
-            return _SearchResults() if any_in_scope else None
-
-        buckets: dict[MediaType, list[Any]] = {
-            MediaType.ARTIST: [],
-            MediaType.ALBUM: [],
-            MediaType.TRACK: [],
-            MediaType.PLAYLIST: [],
-            MediaType.AUDIOBOOK: [],
-            MediaType.PODCAST: [],
-            MediaType.RADIO: [],
-        }
-        for provider, media_type, item_id in claimants:
-            if media_type not in media_types:
-                continue
-            bucket = buckets.get(media_type)
-            if bucket is None:
-                continue
-            try:
-                item = await self.get_item(
-                    media_type=media_type,
-                    item_id=item_id,
-                    provider_instance_id_or_domain=provider.instance_id,
-                )
-            except _MAError as err:
-                self.logger.warning(
-                    "Provider %s could not resolve shareable URL %s: %s",
-                    provider.instance_id,
-                    search_query,
-                    err,
-                )
-                continue
-            bucket.append(item)
-        return _SearchResults(
-            artists=buckets[MediaType.ARTIST],
-            albums=buckets[MediaType.ALBUM],
-            tracks=buckets[MediaType.TRACK],
-            playlists=buckets[MediaType.PLAYLIST],
-            audiobooks=buckets[MediaType.AUDIOBOOK],
-            podcasts=buckets[MediaType.PODCAST],
-            radio=buckets[MediaType.RADIO],
-        )
-
-    _c.MusicController._search_shareable_url = _patched_search_shareable_url  # type: ignore[method-assign, assignment]  # noqa: SLF001 - monkey-patch of MA's own private method is the shim's whole job
-
-
-_install_shareable_url_shim()
-
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
