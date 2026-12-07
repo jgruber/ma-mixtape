@@ -212,45 +212,42 @@ class MixtapeProvider(MusicProvider):
 
     # ---------------- search ----------------
 
-    def _parse_spotify_url_or_uri(self, text: str) -> tuple[str, str] | None:
-        text = text.strip()
-        if m := _SPOTIFY_URL_RE.search(text):
-            return m.group(1).lower(), m.group(2)
-        if m := _SPOTIFY_URI_RE.search(text):
-            return m.group(1).lower(), m.group(2)
-        return None
+    async def claims_shareable_url(
+        self, url_or_uri: str
+    ) -> tuple[MediaType, str] | None:
+        """Claim Spotify public URLs/URIs and resolve them via our ``get_item``.
+
+        Mixtape renders Spotify's public web catalog (any ``open.spotify.com``
+        URL or ``spotify:`` URI for a track, album, playlist, or artist), so
+        pasting one into MA's search box should land on Mixtape even on an
+        install with no official Spotify provider configured. See
+        :meth:`~music_assistant.models.music_provider.MusicProvider.claims_shareable_url`
+        for how MA composes the shareable-URL path across providers that
+        claim the same URL.
+        """
+        text = (url_or_uri or "").strip()
+        match = _SPOTIFY_URL_RE.search(text) or _SPOTIFY_URI_RE.search(text)
+        if match is None:
+            return None
+        kind, item_id = match.group(1).lower(), match.group(2)
+        media_type = {
+            "track": MediaType.TRACK,
+            "album": MediaType.ALBUM,
+            "playlist": MediaType.PLAYLIST,
+            "artist": MediaType.ARTIST,
+        }.get(kind)
+        if media_type is None:
+            return None
+        return media_type, item_id
 
     async def search(
         self, search_query: str, media_types: list[MediaType], limit: int = 5
     ) -> SearchResults:
         results = SearchResults()
 
-        # Pasted URL/URI: direct lookup. Respect the caller's media_types filter so
-        # we don't surface the same item on every per-media-type search() call MA makes
-        # (which otherwise shows the playlist 4x on a Spotify URL search).
-        if parsed := self._parse_spotify_url_or_uri(search_query):
-            kind, item_id = parsed
-            kind_to_type = {
-                "track": MediaType.TRACK,
-                "album": MediaType.ALBUM,
-                "playlist": MediaType.PLAYLIST,
-                "artist": MediaType.ARTIST,
-            }
-            expected = kind_to_type.get(kind)
-            if expected is None or expected not in media_types:
-                return results  # URL is for a type the caller didn't ask for; stay empty.
-            try:
-                if kind == "track":
-                    results.tracks = [await self.get_track(item_id)]
-                elif kind == "album":
-                    results.albums = [await self.get_album(item_id)]
-                elif kind == "playlist":
-                    results.playlists = [await self.get_playlist(item_id)]
-                elif kind == "artist":
-                    results.artists = [await self.get_artist(item_id)]
-            except Exception as err:  # noqa: BLE001
-                self.logger.debug("Spotify URL short-circuit failed for %s: %s", kind, err)
-            return results
+        # Pasted Spotify URLs/URIs are resolved by the controller's shareable-URL
+        # path via :meth:`claims_shareable_url` before this text-search method is
+        # called, so ``search_query`` reaching here is always a text query.
 
         # Anonymous spotapi only exposes track and artist text search; album/playlist
         # discovery via Spotify needs auth. Users paste album/playlist URLs instead.
